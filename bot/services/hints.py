@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Hashable
 
 from pydantic import BaseModel, Field
 
@@ -48,7 +49,7 @@ class Hints(BaseModel):
     hints: list[Hint] = Field(default_factory=list)
 
 
-_cache: dict[int, list[Hint]] = {}
+_cache: dict[Hashable, list[Hint]] = {}
 
 
 def _tidy(hints: list[Hint]) -> list[Hint]:
@@ -88,12 +89,12 @@ async def _plain(line: str, level: str) -> list[Hint]:
     return _tidy([Hint(en=l) for l in (reply or "").splitlines() if l.strip()])
 
 
-async def suggest(turn_id: int, line: str, level: str) -> list[Hint]:
+async def suggest(turn_id: Hashable, line: str, level: str) -> list[Hint]:
     """Three graded replies to `line`, or an empty list. Never raises.
 
-    Cached per turn: pressing the button twice should show the same three, not
-    a new set — a hint that changes when you look again is harder to use, not
-    easier.
+    Cached per turn or daily task: pressing the button twice should show the
+    same three, not a new set — a hint that changes when you look again is
+    harder to use, not easier.
     """
     if turn_id in _cache:
         return _cache[turn_id]

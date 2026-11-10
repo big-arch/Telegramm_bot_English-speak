@@ -50,6 +50,11 @@ class HintCB(CallbackData, prefix="hint"):
     turn_id: int
 
 
+class DailyHintCB(CallbackData, prefix="dhint"):
+    plan_id: int
+    kind: str
+
+
 class ScenarioCB(CallbackData, prefix="scn"):
     key: str  # a scenario key, or "menu" for the list itself
 

@@ -24,9 +24,9 @@ from sqlalchemy.ext.asyncio import AsyncSession as DbSession
 
 from bot import personas as personas_mod
 from bot import scenarios as scenarios_mod
-from bot.callbacks import FinishCB, HintCB, TopicCB, RecoverCB
+from bot.callbacks import DailyHintCB, FinishCB, HintCB, TopicCB, RecoverCB
 from bot.config import settings
-from bot.db.models import ErrorRecord, IncomingTurn, Session, Topic, Turn, User
+from bot.db.models import DailyPlan, ErrorRecord, IncomingTurn, Session, Topic, Turn, User
 from bot.db.repositories import ErrorRepo, SessionRepo, TurnRepo, UsageRepo
 from bot.keyboards.common import debrief_kb, opening_kb, reader_kb
 from bot.services import conversation as convo_service
@@ -125,9 +125,10 @@ async def start_topic(
 
 
 @router.callback_query(HintCB.filter())
+@router.callback_query(DailyHintCB.filter())
 async def give_hint(
     query: CallbackQuery,
-    callback_data: HintCB,
+    callback_data: HintCB | DailyHintCB,
     session: DbSession,
     user: User,
 ) -> None:
@@ -136,7 +137,15 @@ async def give_hint(
         await query.answer()
         return
 
-    if callback_data.turn_id == 0:
+    if isinstance(callback_data, DailyHintCB):
+        plan = await session.get(DailyPlan, callback_data.plan_id)
+        if plan is None or plan.user_id != user.id or callback_data.kind not in {"conversation", "skill"}:
+            await query.answer()
+            return
+        # DailyPlan keeps stable prompts; active_task and the free session can change.
+        line = plan.conversation_prompt if callback_data.kind == "conversation" else plan.skill_prompt
+        cache_key = ("daily", plan.id, callback_data.kind)
+    elif callback_data.turn_id == 0:
         # The opening line of the conversation in progress — not a turn yet.
         convo = await SessionRepo(session).active_for(user.id)
         line = convo.opening_line if convo else None

@@ -13,6 +13,7 @@ from bot import personas as personas_mod
 from bot import scenarios as scenarios_mod
 from bot.config import settings
 from bot.callbacks import (
+    DailyHintCB,
     FinishCB,
     GoalCB,
     HintCB,
@@ -54,6 +55,13 @@ def opening_kb() -> InlineKeyboardMarkup:
     freeze. turn_id 0 means "the opening line of the conversation in progress"."""
     kb = InlineKeyboardBuilder()
     kb.button(text="💡 Как ответить?", callback_data=HintCB(turn_id=0))
+    return kb.as_markup()
+
+
+def daily_hint_kb(plan_id: int, kind: str) -> InlineKeyboardMarkup:
+    """Bind the hint to this persisted daily prompt, independent of selection."""
+    kb = InlineKeyboardBuilder()
+    kb.button(text="💡 Как ответить?", callback_data=DailyHintCB(plan_id=plan_id, kind=kind))
     return kb.as_markup()
 
 

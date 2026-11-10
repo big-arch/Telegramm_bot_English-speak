@@ -9,13 +9,13 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from bot.db.upsert import insert
+from bot.services.companion_time import zone
 
 from bot.db.models import (
     AudioCache,
@@ -550,7 +550,7 @@ async def streak_days(session: AsyncSession, user_id: int, tz_name: str = "UTC")
     )
 
     try:
-        tz = ZoneInfo(tz_name)
+        tz = zone(tz_name)
     except Exception:
         tz = timezone.utc
 

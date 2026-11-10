@@ -502,3 +502,105 @@ async def test_daily_attribution_rollback_keeps_evidence_in_same_turn_transactio
     async with sessionmaker() as fresh:
         assert await fresh.scalar(select(func.count()).select_from(DailyPractice))==0
         assert await fresh.scalar(select(func.count()).select_from(Turn).where(Turn.user_id==uid))==0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('proactive_session', [False, True])
+async def test_daily_hints_follow_displayed_task_after_switch_and_restart(db, monkeypatch, proactive_session):
+    from aiogram.types import Chat, Message
+    from bot.callbacks import HintCB
+    from bot.handlers import conversation, daily as daily_handler
+    from bot.services import daily, hints, llm
+    from bot.services.backends import Usage
+
+    u = await learner(db)
+    plan = await daily.get_or_create(db, u)
+    plan.skill_prompt = 'Describe a room. Use a/an for one new thing and the when you mention it again.'
+    if proactive_session:
+        convo = await SessionRepo(db).start(user_id=u.id, persona_key='emma', topic_id=None)
+        assert convo.opening_line is None
+    else:
+        convo = await daily.begin(db, u, plan)
+    original_opener = convo.opening_line
+    await db.commit()
+    message = Message(message_id=10, date=datetime.now(timezone.utc), chat=Chat(id=u.tg_id, type='private'))
+    answers = AsyncMock()
+    monkeypatch.setattr(Message, 'answer', answers)
+    hints._cache.clear()
+
+    class Backend:
+        async def complete_json(self, *, prompt, schema, **kwargs):
+            # Expose the actual line sent to the provider in the learner-visible reply.
+            line = prompt.split('Their partner just said: "', 1)[1].split('"\n', 1)[0]
+            return schema(hints=[hints.Hint(en=line)]), Usage()
+    monkeypatch.setattr(llm, 'get_backend', lambda: Backend())
+
+    buttons = []
+    for kind in ('conversation', 'skill', 'conversation'):
+        query = SimpleNamespace(data=f'daily:{kind}:{plan.id}', message=message, answer=AsyncMock())
+        await daily_handler.choose_task(query, db, u)
+        shown = answers.call_args
+        buttons.append((shown.args[0], shown.kwargs['reply_markup'].inline_keyboard[0][0].callback_data))
+    assert convo.opening_line == original_opener
+
+    # Older buttons retain their own task after another selection and a DB-session restart.
+    async with sessionmaker() as fresh:
+        restored_user = await fresh.get(User, u.id)
+        for prompt, raw_callback in (buttons[0], buttons[1], buttons[2], buttons[1]):
+            if raw_callback.startswith('hint:'):
+                callback = HintCB.unpack(raw_callback)
+            else:
+                from bot.callbacks import DailyHintCB
+                callback = DailyHintCB.unpack(raw_callback)
+            before = answers.await_count
+            await conversation.give_hint(SimpleNamespace(message=message, answer=AsyncMock()), callback, fresh, restored_user)
+            assert answers.await_count == before + 1, 'every daily prompt must offer usable hints'
+            assert prompt in answers.call_args.args[0]
+
+        from bot.callbacks import DailyHintCB
+        from bot.db.models import DailyPlan
+        next_plan = DailyPlan(user_id=u.id, local_day='2099-01-01', timezone_name='UTC',
+                              conversation_prompt='What would you like to cook?', skill_prompt='Describe your kitchen.')
+        fresh.add(next_plan)
+        await fresh.commit()
+        await conversation.give_hint(SimpleNamespace(message=message, answer=AsyncMock()),
+                                     DailyHintCB(plan_id=next_plan.id, kind='conversation'), fresh, restored_user)
+        assert 'What would you like to cook?' in answers.call_args.args[0]
+
+        # A valid button from a different learner cannot expose their plan prompt.
+        stranger = User(tg_id=100, timezone='UTC')
+        fresh.add(stranger)
+        await fresh.commit()
+        before = answers.await_count
+        await conversation.give_hint(SimpleNamespace(message=message, answer=AsyncMock()), callback, fresh, stranger)
+        assert answers.await_count == before
+    hints._cache.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('offset', 'iana', 'now', 'practice'), [
+    ('UTC+14:00', 'Pacific/Kiritimati', datetime(2026, 11, 10, 1, tzinfo=timezone.utc),
+     [datetime(2026, 11, 9, 10, 30, tzinfo=timezone.utc), datetime(2026, 11, 9, 9, 30, tzinfo=timezone.utc)]),
+    ('UTC+05:30', 'Asia/Kolkata', datetime(2026, 11, 10, 20, tzinfo=timezone.utc),
+     [datetime(2026, 11, 10, 18, 45, tzinfo=timezone.utc), datetime(2026, 11, 10, 18, 15, tzinfo=timezone.utc)]),
+    ('UTC-05:00', 'America/Lima', datetime(2026, 11, 10, 7, tzinfo=timezone.utc),
+     [datetime(2026, 11, 10, 5, 30, tzinfo=timezone.utc), datetime(2026, 11, 10, 4, 30, tzinfo=timezone.utc)]),
+])
+async def test_streak_uses_supported_offsets_at_local_midnight(db, monkeypatch, offset, iana, now, practice):
+    from bot.db import repositories
+    u = await learner(db)
+    s = Session(user_id=u.id, persona_key='emma')
+    db.add(s)
+    await db.flush()
+    for at in practice:
+        await turn(db, u, s, at)
+    await db.commit()
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(repositories, 'datetime', FixedDatetime)
+    assert await repositories.streak_days(db, u.id, iana) == 2
+    assert await repositories.streak_days(db, u.id, offset) == 2
+    # Corrupt legacy values retain the previous UTC fallback.
+    assert await repositories.streak_days(db, u.id, 'not/a/zone') == 1

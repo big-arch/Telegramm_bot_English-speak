@@ -53,9 +53,9 @@ async def choose_task(query: CallbackQuery, session, user):
         except ValueError as exc:
             await query.message.answer(str(exc))
             return
-        from bot.keyboards.common import opening_kb
+        from bot.keyboards.common import daily_hint_kb
         prompt = plan.conversation_prompt if kind=='conversation' else plan.skill_prompt
-        await query.message.answer(prompt,parse_mode=None,reply_markup=opening_kb())
+        await query.message.answer(prompt,parse_mode=None,reply_markup=daily_hint_kb(plan.id,kind))
 
 
 async def _review_cards(message,db,user,plan):

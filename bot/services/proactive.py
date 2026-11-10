@@ -293,9 +293,10 @@ async def _send(db, user, row, bot, now, *, clock=None):
         from bot.db.models import DailyPlan
         plan = await db.scalar(select(DailyPlan).where(DailyPlan.user_id == user.id,
             DailyPlan.local_day == local_day(user, now)))
-        if plan is not None and not plan.conversation_completed_at and plan.session_id != row.session_id:
-            plan.session_id = row.session_id
-            plan.conversation_started_at = now
+        if plan is not None and not plan.conversation_completed_at:
+            from bot.services import daily
+            convo = await db.get(Session, row.session_id)
+            await daily.select_task(db, user, plan, convo, now=now)
     await db.commit()
     logger.info("initiative sent user=%s slot=%s", user.id, row.slot)
 

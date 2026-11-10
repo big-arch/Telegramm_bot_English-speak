@@ -31,6 +31,8 @@ async def turn(db, u, s, at, **kw):
     t = Turn(user_id=u.id, session_id=s.id, modality='text', user_text='I like to walk in the park today with friends', assistant_text='Fine', accuracy_score=80, created_at=at, **kw)
     db.add(t)
     await db.flush()
+    from bot.services.daily import record_turn
+    await record_turn(db, u, t)
     return t
 
 @pytest.mark.asyncio
@@ -379,3 +381,124 @@ async def test_historical_finished_conversation_is_not_relabelled_as_a_first(db)
     await turn(db,u,new,datetime.now(timezone.utc));await db.commit()
     await SessionRepo(db).finish(new,summary=None,accuracy=None,wpm=None)
     assert (await analytics.aggregate(db))['events']['first_conversation']==0
+
+@pytest.mark.asyncio
+async def test_latest_daily_selection_survives_restart_and_does_not_finish_abandoned_skill(db):
+    from bot.services import daily
+    u=await learner(db)
+    p=await daily.get_or_create(db,u,now=NOW)
+    s=await daily.begin(db,u,p,kind='skill',now=NOW)
+    skill_start=p.skill_started_at
+    await daily.begin(db,u,p,kind='conversation',now=NOW+timedelta(seconds=1))
+    assert p.conversation_prompt in await daily.context(db,u,s,now=NOW)
+    async with sessionmaker() as fresh:
+        fresh_user=await fresh.get(User,u.id)
+        fresh_session=await fresh.get(Session,s.id)
+        assert p.conversation_prompt in await daily.context(fresh,fresh_user,fresh_session,now=NOW)
+    for i in range(3):
+        await turn(db,u,s,NOW+timedelta(minutes=i+1))
+    st=await daily.status(db,u,p,now=NOW+timedelta(minutes=4))
+    assert st['conversation'] and not st['skill']
+    assert p.skill_started_at==skill_start
+
+@pytest.mark.asyncio
+async def test_switching_tasks_preserves_real_progress_without_double_counting_taps(db):
+    from bot.services import daily
+    u=await learner(db)
+    p=await daily.get_or_create(db,u,now=NOW)
+    s=await daily.begin(db,u,p,now=NOW)
+    original=p.conversation_started_at
+    for i in range(2):
+        await turn(db,u,s,NOW+timedelta(minutes=i+1))
+    await daily.begin(db,u,p,kind='skill',now=NOW+timedelta(minutes=3))
+    await turn(db,u,s,NOW+timedelta(minutes=4))
+    st=await daily.status(db,u,p,now=NOW+timedelta(minutes=5))
+    assert st['skill'] and not st['conversation']
+    await daily.begin(db,u,p,kind='conversation',now=NOW+timedelta(minutes=6))
+    await daily.begin(db,u,p,kind='conversation',now=NOW+timedelta(minutes=7))
+    assert p.conversation_started_at==original
+    assert not (await daily.status(db,u,p,now=NOW+timedelta(minutes=8)))['conversation']
+    await turn(db,u,s,NOW+timedelta(minutes=9))
+    assert (await daily.status(db,u,p,now=NOW+timedelta(minutes=10)))['conversation']
+
+@pytest.mark.asyncio
+async def test_real_turn_uses_most_recent_selected_daily_task(db,monkeypatch):
+    from bot.services import daily,conversation,llm,memory
+    from bot.services.backends import Usage
+    u=await learner(db)
+    now=datetime.now(timezone.utc)
+    p=await daily.get_or_create(db,u,now=now)
+    s=await daily.begin(db,u,p,kind='skill',now=now)
+    await daily.begin(db,u,p,kind='conversation',now=now)
+    monkeypatch.setattr(memory,'refresh',AsyncMock(return_value=False))
+    monkeypatch.setattr(llm,'tutor_reply',AsyncMock(return_value=('What else?',Usage())))
+    monkeypatch.setattr(llm,'assess',AsyncMock(return_value=(None,Usage())))
+    await conversation.process_turn(db,user=u,convo=s,topic=None,text='I enjoy long walks with friends.',modality='text')
+    assert p.conversation_prompt in llm.tutor_reply.call_args.kwargs['topic_goal']
+    assert p.skill_completed_at is None
+
+@pytest.mark.asyncio
+async def test_topic_switch_then_explicit_finish_captures_first_once(db):
+    from bot.services.analytics import aggregate
+    u=await learner(db)
+    repo=SessionRepo(db)
+    first=await repo.start(user_id=u.id,persona_key='emma',topic_id=None)
+    await turn(db,u,first,NOW)
+    second=await repo.start(user_id=u.id,persona_key='emma',topic_id=None)
+    assert (await aggregate(db))['events']['first_conversation']==0
+    await turn(db,u,second,NOW+timedelta(minutes=1))
+    await repo.finish(second,summary=None,accuracy=None,wpm=None)
+    assert (await aggregate(db))['events']['first_conversation']==1
+    await repo.finish(second,summary=None,accuracy=None,wpm=None)
+    third=await repo.start(user_id=u.id,persona_key='emma',topic_id=None)
+    await turn(db,u,third,NOW+timedelta(minutes=2))
+    await repo.finish(third,summary=None,accuracy=None,wpm=None)
+    assert (await aggregate(db))['events']['first_conversation']==1
+
+@pytest.mark.asyncio
+async def test_saved_daily_evidence_cannot_be_reassigned_after_switch_and_survives_restart(db):
+    from bot.db.models import DailyPractice
+    from bot.services import daily
+    u=await learner(db)
+    p=await daily.get_or_create(db,u,now=NOW)
+    s=await daily.begin(db,u,p,now=NOW)
+    t=await turn(db,u,s,NOW+timedelta(seconds=1))
+    await daily.begin(db,u,p,kind='skill',now=NOW)
+    await daily.record_turn(db,u,t)
+    await daily.record_turn(db,u,t)
+    await db.commit()
+    evidence=await db.get(DailyPractice,t.id)
+    assert evidence.kind=='conversation'
+    assert await db.scalar(select(func.count()).select_from(DailyPractice))==1
+    async with sessionmaker() as fresh:
+        fresh_user=await fresh.get(User,u.id)
+        fresh_plan=await daily.get_or_create(fresh,fresh_user,now=NOW)
+        fresh_session=await fresh.get(Session,s.id)
+        await daily.begin(fresh,fresh_user,fresh_plan,kind='conversation',now=NOW+timedelta(seconds=2))
+        for i in range(2):
+            await turn(fresh,fresh_user,fresh_session,NOW+timedelta(minutes=i+1))
+        st=await daily.status(fresh,fresh_user,fresh_plan,now=NOW+timedelta(minutes=3))
+        assert st['conversation'] and not st['skill']
+
+@pytest.mark.asyncio
+async def test_daily_attribution_rollback_keeps_evidence_in_same_turn_transaction(db,monkeypatch):
+    from bot.db.models import DailyPractice
+    from bot.services import daily,conversation,llm,memory
+    from bot.services.backends import Usage
+    u=await learner(db)
+    p=await daily.get_or_create(db,u)
+    s=await daily.begin(db,u,p)
+    uid=u.id
+    monkeypatch.setattr(memory,'refresh',AsyncMock(return_value=False))
+    monkeypatch.setattr(llm,'tutor_reply',AsyncMock(return_value=('What else?',Usage())))
+    monkeypatch.setattr(llm,'assess',AsyncMock(return_value=(None,Usage())))
+    async def stop_before_commit(*args,**kwargs):
+        assert await db.scalar(select(func.count()).select_from(DailyPractice))==1
+        raise RuntimeError('simulated failure before turn commit')
+    monkeypatch.setattr(daily,'update_completion',stop_before_commit)
+    with pytest.raises(RuntimeError,match='before turn commit'):
+        await conversation.process_turn(db,user=u,convo=s,topic=None,text='I enjoy long walks with friends.',modality='text')
+    await db.rollback()
+    async with sessionmaker() as fresh:
+        assert await fresh.scalar(select(func.count()).select_from(DailyPractice))==0
+        assert await fresh.scalar(select(func.count()).select_from(Turn).where(Turn.user_id==uid))==0

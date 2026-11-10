@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -105,7 +105,7 @@ class SessionRepo:
         await self.session.execute(
             update(Session)
             .where(Session.user_id == user_id, Session.finished_at.is_(None))
-            .values(finished_at=datetime.now(timezone.utc))
+            .values(finished_at=datetime.now(timezone.utc), finish_reason="replaced")
         )
         convo = Session(user_id=user_id, persona_key=persona_key, topic_id=topic_id)
         self.session.add(convo)
@@ -121,6 +121,7 @@ class SessionRepo:
         wpm: float | None,
     ) -> None:
         convo.finished_at = datetime.now(timezone.utc)
+        convo.finish_reason = "finished"
         convo.summary = summary
         convo.accuracy = accuracy
         convo.words_per_minute = wpm
@@ -129,7 +130,9 @@ class SessionRepo:
             Turn.modality.in_(("text", "voice")), Turn.user_text != "").limit(1))
         previous = await self.session.scalar(select(Turn.id).join(Session, Session.id == Turn.session_id).where(
             Session.user_id == convo.user_id, Session.id != convo.id,
-            Session.finished_at.is_not(None), Turn.modality.in_(("text", "voice")),
+            Session.finished_at.is_not(None),
+            or_(Session.finish_reason.is_(None), Session.finish_reason != "replaced"),
+            Turn.modality.in_(("text", "voice")),
             Turn.user_text != "").limit(1))
         if has_turn and previous is None:
             from bot.services.analytics import capture

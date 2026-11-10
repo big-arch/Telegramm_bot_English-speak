@@ -218,6 +218,7 @@ async def process_turn(
         from bot.services.progress import word_count
         turn.word_count = word_count(text)
     await TurnRepo(db).add(turn)
+    await daily.record_turn(db, user, turn)
 
     if assessment is not None:
         await error_repo.add_many(

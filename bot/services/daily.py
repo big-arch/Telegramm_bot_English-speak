@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timedelta
 
 from sqlalchemy import func, select
 
-from bot.db.models import DailyPlan, ErrorRecord, ReviewLog, Turn, UserCard
+from bot.db.models import DailyPractice, DailyPlan, ErrorRecord, ReviewLog, Turn, UserCard
 from bot.db.repositories import SessionRepo
 from bot.db.upsert import insert
 from bot.services.companion_time import local_day, utc, zone
@@ -90,24 +90,55 @@ async def begin(db, user, plan, *, kind='conversation', now=None):
         if convo is None:
             convo = await SessionRepo(db).start(user_id=user.id, persona_key=user.persona_key, topic_id=None)
             convo.opening_line = plan.conversation_prompt if kind == 'conversation' else plan.skill_prompt
-        # First start is retained so repeat taps cannot erase already saved practice.
-        if kind == 'conversation' and plan.session_id != convo.id:
-            plan.session_id, plan.conversation_started_at = convo.id, now
-        elif kind == 'skill' and plan.skill_session_id != convo.id:
-            plan.skill_session_id, plan.skill_started_at = convo.id, now
+        await select_task(db, user, plan, convo, kind=kind, now=now)
         await db.commit()
         return convo
 
 
+async def select_task(db, user, plan, convo, *, kind='conversation', now=None):
+    """Flush-only selection; retain first start within the same session and saved evidence."""
+    if plan.user_id != user.id or convo.user_id != user.id or kind not in ('conversation', 'skill'):
+        raise ValueError('Invalid daily task selection')
+    now = utc(now)
+    if kind == 'conversation' and plan.session_id != convo.id:
+        plan.session_id, plan.conversation_started_at = convo.id, now
+    elif kind == 'skill' and plan.skill_session_id != convo.id:
+        plan.skill_session_id, plan.skill_started_at = convo.id, now
+    plan.active_task = kind
+    await db.flush()
+
+
+async def record_turn(db, user, turn):
+    """Link a newly saved substantive turn once to its selected task; never commit."""
+    if turn.user_id != user.id or turn.modality not in ('text', 'voice') or not turn.user_text.strip():
+        return
+    now = utc(turn.created_at)
+    plan = await db.scalar(select(DailyPlan).where(DailyPlan.user_id == user.id,
+        DailyPlan.local_day == local_day(user, now)))
+    if plan is None or plan.active_task not in ('conversation', 'skill'):
+        return
+    kind = plan.active_task
+    session_id = plan.session_id if kind == 'conversation' else plan.skill_session_id
+    started = plan.conversation_started_at if kind == 'conversation' else plan.skill_started_at
+    start, end = bounds(plan)
+    if (session_id != turn.session_id or not started or now < max(start, utc(started))
+            or now >= end or getattr(plan, f'{kind}_completed_at')):
+        return
+    await db.execute(insert(DailyPractice).values(turn_id=turn.id, plan_id=plan.id, kind=kind)
+        .on_conflict_do_nothing(index_elements=[DailyPractice.turn_id]))
+
+
 async def context(db, user, convo, *, now=None):
-    """Supply the actual daily question when an existing free conversation is reused."""
+    """Supply only the learner's currently selected daily task, without fallback."""
     plan = await db.scalar(select(DailyPlan).where(DailyPlan.user_id == user.id,
         DailyPlan.local_day == local_day(user, now)))
     if not plan:
         return None
-    if plan.skill_session_id == convo.id and plan.skill_started_at and not plan.skill_completed_at:
+    if (plan.active_task == 'skill' and plan.skill_session_id == convo.id
+            and plan.skill_started_at and not plan.skill_completed_at):
         return f'Current daily practice: {plan.skill_prompt}'
-    if plan.session_id == convo.id and not plan.conversation_completed_at:
+    if (plan.active_task == 'conversation' and plan.session_id == convo.id
+            and not plan.conversation_completed_at):
         return f'Current daily conversation: {plan.conversation_prompt}'
     return None
 
@@ -125,10 +156,11 @@ async def status(db, user, plan, *, now=None):
         field = f'{kind}_completed_at'
         if session_id and started and not getattr(plan, field):
             modalities = ('voice',) if kind == 'skill' and plan.skill_category == 'pronunciation' else ('text', 'voice')
-            times = list(await db.scalars(select(Turn.created_at).where(
-                Turn.user_id == user.id, Turn.session_id == session_id,
+            times = list(await db.scalars(select(Turn.created_at).join(DailyPractice, DailyPractice.turn_id == Turn.id).where(
+                DailyPractice.plan_id == plan.id, DailyPractice.kind == kind,
+                Turn.user_id == user.id,
                 Turn.modality.in_(modalities), Turn.user_text != '',
-                Turn.created_at >= max(start, utc(started)), Turn.created_at < end,
+                Turn.created_at >= start, Turn.created_at < end,
             ).order_by(Turn.created_at, Turn.id).limit(required)))
             if len(times) >= required:
                 setattr(plan, field, times[-1])

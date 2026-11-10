@@ -120,6 +120,8 @@ class Session(Base):
 
     started_at: Mapped[datetime] = _ts()
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # NULL is unknown legacy evidence; replacements are not explicit finishes.
+    finish_reason: Mapped[str | None] = mapped_column(String(12))
     # The tutor's first line. Kept so it can be replayed into the model's
     # history — without it the model does not know what question the learner's
     # first answer is answering.
@@ -411,6 +413,7 @@ class DailyPlan(Base):
     conversation_prompt: Mapped[str] = mapped_column(Text)
     skill_category: Mapped[str | None] = mapped_column(String(24))
     skill_prompt: Mapped[str] = mapped_column(Text)
+    active_task: Mapped[str | None] = mapped_column(String(16))
     card_ids_json: Mapped[str] = mapped_column(Text, default='[]')
     session_id: Mapped[int | None] = mapped_column(ForeignKey('sessions.id', ondelete='SET NULL'))
     skill_session_id: Mapped[int | None] = mapped_column(ForeignKey('sessions.id', ondelete='SET NULL'))
@@ -433,3 +436,11 @@ class LearningEvent(Base):
     local_day: Mapped[str] = mapped_column(String(10))
     created_at: Mapped[datetime] = _ts()
     __table_args__ = (UniqueConstraint('user_id', 'kind', 'source_key', name='uq_learning_event'),)
+
+
+class DailyPractice(Base):
+    """Each real learner turn belongs to at most one selected daily task."""
+    __tablename__ = 'daily_practice'
+    turn_id: Mapped[int] = mapped_column(ForeignKey('turns.id', ondelete='CASCADE'), primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey('daily_plans.id', ondelete='CASCADE'), index=True)
+    kind: Mapped[str] = mapped_column(String(16))

@@ -57,7 +57,20 @@ def _build_history(convo: Session, past: list[Turn], current_text: str, *, initi
 
     events = [(utc(turn.created_at), 0, turn.id, turn) for turn in past]
     events += [(utc(row.sent_at), 1, row.id, row) for row in initiatives or []]
-    for _, kind, _, event in sorted(events, key=lambda item: item[:3]):
+    # Shared chronology budget: an assistant-only initiative costs one message,
+    # a complete learner exchange costs two. Always retain the newest event,
+    # including the initiative a current user message may be answering.
+    retained = []
+    budget = HISTORY_TURNS * 2
+    for event in sorted(events, key=lambda item: item[:3], reverse=True):
+        cost = 2 if event[1] == 0 else 1
+        if cost > budget:
+            break
+        retained.append(event)
+        budget -= cost
+    if len(retained) < len(events) or budget < 2:
+        history = []  # an old topic opener must not outlive its discarded replies
+    for _, kind, _, event in reversed(retained):
         if kind == 0 and event.user_text:
             history.append({"role": "user", "content": event.user_text})
             history.append({"role": "assistant", "content": event.assistant_text})

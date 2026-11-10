@@ -15,9 +15,9 @@ from sqlalchemy import exists, select
 from bot import personas
 from bot.config import settings
 from bot.db.base import sessionmaker
-from bot.db.models import Initiative, Session, Turn, User
+from bot.db.models import Initiative, MemoryFact, Session, Turn, User
 from bot.db.repositories import SessionRepo, UsageRepo
-from bot.services import llm, memory
+from bot.services import companion_opener, llm, memory
 from bot.services.companion_provider import bounded
 from bot.services.companion_time import local_day, utc, zone
 from bot.services.user_locks import user_lock
@@ -94,13 +94,14 @@ async def plan_slots(db, user, *, now=None):
     return sorted(rows, key=lambda row: row.slot)
 
 
-async def history(db, session_id: int | None):
-    """Delivered assistant-only rows, oldest first; no pending/unknown text."""
+async def history(db, session_id: int | None, *, limit: int = 24):
+    """Recent delivered assistant-only rows, oldest first, bounded in SQL."""
     if session_id is None:
         return []
-    return list(await db.scalars(select(Initiative).where(
+    rows = list(await db.scalars(select(Initiative).where(
         Initiative.session_id == session_id, Initiative.status == "sent",
-    ).order_by(Initiative.sent_at, Initiative.id)))
+    ).order_by(Initiative.sent_at.desc(), Initiative.id.desc()).limit(min(max(limit, 1), 24))))
+    return list(reversed(rows))
 
 
 async def recover(db):
@@ -145,8 +146,13 @@ async def _reason(db, user, now):
         Initiative.sent_at >= now - timedelta(days=7),
     )))
     used = set(recent)
+    # Also recognize pre-canonical quote keys already in the journal. A recent
+    # older paraphrase must not reopen the same topic after a code upgrade.
+    used_quotes = list(await db.scalars(select(MemoryFact.quote).where(
+        MemoryFact.user_id == user.id, MemoryFact.reason_key.in_(used))))
     for fact in await memory.facts_for(db, user, now=now):
-        if fact.reason_key not in used and (not fact.used_at or now - utc(fact.used_at) >= timedelta(days=7)):
+        if (fact.reason_key not in used and not any(memory.same_topic(fact.quote, quote) for quote in used_quotes)
+                and (not fact.used_at or now - utc(fact.used_at) >= timedelta(days=7))):
             return fact.reason_key, fact
     if "practice" not in used:
         return "practice", None
@@ -174,8 +180,9 @@ async def _prepare(db, user, row, now):
     row.persona_key = convo.persona_key if convo else user.persona_key
     row.session_id = convo.id if convo else None
     if fact:
-        # Exact quote rather than a generated story, date or assumed outcome.
-        row.text = f'You mentioned: “{fact.quote}” Want to tell me more about that in English?'
+        row.text, usage = await companion_opener.generate(user, personas.get(row.persona_key), fact, now=now)
+        await UsageRepo(db).bump(user_id=user.id, day=local_day(user, now),
+                                 llm_in=usage.input_tokens, llm_out=usage.output_tokens)
     else:
         practice, plan_usage = await practice_invitation(db, user, now=now)
         await UsageRepo(db).bump(user_id=user.id, day=local_day(user, now),
@@ -288,9 +295,10 @@ async def tick(bot, *, now=None):
     clock = (lambda: utc(now)) if now is not None else utc
     now = clock()
     async with sessionmaker() as db:
-        pending_memory = exists(select(Turn.id).where(
+        pending_memory = exists(select(Turn.id).join(Session, Session.id == Turn.session_id).where(
             Turn.user_id == User.id, Turn.id > User.memory_cursor,
-            Turn.id > User.memory_watermark, Turn.modality.in_(("text", "voice"))))
+            Turn.id > User.memory_watermark, Turn.modality.in_(("text", "voice")),
+            Session.scenario_key.is_(None)))
         ids = list(await db.scalars(select(User.id).where(
             pending_memory | ((User.proactive_limit > 0) & User.is_active.is_(True)))))
     for user_id in ids:

@@ -654,3 +654,218 @@ async def test_refresh_reloads_clear_watermark_from_other_database_session(db, l
         await memory.clear(db, learner)
         assert not await memory.refresh(other, stale, force=True, now=NOW)
     assert await db.scalar(select(func.count()).select_from(MemoryFact)) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind,quote,question', [
+    ('event', 'I have a job interview next week.', 'What would you like to practise for the interview?'),
+    ('interest', 'Мне нравится кататься на велосипеде.', 'What do you enjoy most about cycling?'),
+    ('topic', 'I want to discuss how cities can reduce traffic.', 'Which change would help traffic in your city?'),
+])
+async def test_personal_opener_is_generated_from_evidence_and_mention_time(db, learner, monkeypatch, kind, quote, question):
+    from bot.services import memory, proactive
+    from bot.db.models import MemoryFact
+    rows = await turns(db, learner, n=1, text=quote)
+    fact = MemoryFact(user_id=learner.id, source_turn_id=rows[0].id, quote=quote, kind=kind,
+                      reason_key=memory.reason_key(quote), mentioned_at=NOW - timedelta(days=1),
+                      expires_at=NOW + timedelta(days=7))
+    db.add(fact)
+    await db.commit()
+    calls = []
+    class Backend:
+        async def complete_json(self, **kwargs):
+            calls.append(kwargs)
+            return kwargs['schema'](source_turn_id=rows[0].id, question=question, supported=True,
+                                    unsupported_assumptions=[]), Usage(23, 11)
+    monkeypatch.setattr(llm, 'get_backend', lambda: Backend())
+    row = await due_slot(db, learner)
+    assert await proactive._prepare(db, learner, row, NOW)
+    assert row.text == question
+    assert len(calls) == 1
+    prompt = calls[0]['prompt']
+    assert quote in prompt and str(rows[0].id) in prompt
+    assert (NOW - timedelta(days=1)).isoformat() in prompt and NOW.isoformat() in prompt
+    assert 'A2' in calls[0]['system'] and 'Emma' in calls[0]['system']
+    usage = await db.scalar(select(UsageDay))
+    assert usage.llm_input_tokens == 23 and usage.llm_output_tokens == 11
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['timeout', 'unsupported', 'wrong_source', 'russian'])
+async def test_personal_generation_falls_back_without_copying_source_or_inventing_outcome(db, learner, monkeypatch, outcome):
+    from bot.services import memory, proactive
+    from bot.db.models import MemoryFact
+    rows = await turns(db, learner, n=1, text='Завтра у меня собеседование.')
+    db.add(MemoryFact(user_id=learner.id, source_turn_id=rows[0].id, quote=rows[0].user_text, kind='event',
+                      reason_key=memory.reason_key(rows[0].user_text), mentioned_at=NOW,
+                      expires_at=NOW + timedelta(days=7)))
+    await db.commit()
+    class Backend:
+        async def complete_json(self, **kwargs):
+            if outcome == 'timeout': raise TimeoutError()
+            return kwargs['schema'](source_turn_id=999 if outcome == 'wrong_source' else rows[0].id,
+                                    question='Как прошло собеседование?' if outcome == 'russian' else 'How did the successful interview go?',
+                                    supported=outcome != 'unsupported',
+                                    unsupported_assumptions=['success'] if outcome == 'unsupported' else []), Usage(5, 2)
+    monkeypatch.setattr(llm, 'get_backend', lambda: Backend())
+    row = await due_slot(db, learner)
+    assert await proactive._prepare(db, learner, row, NOW)
+    assert 'Завтра' not in row.text and 'successful' not in row.text and 'Как' not in row.text
+    assert row.text.endswith('?')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('finished', [False, True])
+async def test_roleplay_never_becomes_personal_memory_or_recent_context(db, learner, backend, finished):
+    from bot.services import memory
+    from bot.db.models import MemoryFact
+    scene = Session(user_id=learner.id, persona_key='emma', scenario_key='passport',
+                    finished_at=NOW if finished else None)
+    db.add(scene)
+    await db.flush()
+    row = Turn(user_id=learner.id, session_id=scene.id, modality='text',
+               user_text='I am visiting New York for a conference.', assistant_text='Show your passport.',
+               created_at=NOW - timedelta(hours=1))
+    db.add(row)
+    await db.commit()
+    backend.facts = [dict(source_turn_id=row.id, quote=row.user_text, kind='event', sensitive=False)]
+    assert not await memory.refresh(db, learner, force=True, now=NOW)
+    assert not backend.calls
+    assert await memory.context(db, learner, now=NOW) is None
+    assert await db.scalar(select(func.count()).select_from(MemoryFact)) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('current,stale', [(0, 3), (1, 3), (3, 0)])
+async def test_old_timezone_callback_preserves_current_consent(db, learner, current, stale):
+    from bot.handlers import companion
+    from bot.callbacks import CompanionCB
+    from aiogram.types import CallbackQuery, Chat, Message, User as TgUser
+    await opt_in(db, learner, limit=current)
+    sent = Message(message_id=4, date=NOW, chat=Chat(id=learner.tg_id, type='private'))
+    query = CallbackQuery(id='q', from_user=TgUser(id=learner.tg_id, is_bot=False, first_name='T'),
+                          chat_instance='ci', message=sent)
+    # Real callback path, stub only Telegram methods on the Pydantic classes.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(CallbackQuery, 'answer', AsyncMock())
+        patch.setattr(Message, 'edit_text', AsyncMock())
+        await companion.choose(query, CompanionCB(action='setzone', value='Europe/Berlin', limit=stale), db, learner)
+    assert learner.timezone == 'Europe/Berlin'
+    assert learner.proactive_limit == current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['sent', 'unknown'])
+async def test_paraphrased_interest_reuses_reason_and_seven_day_cooldown_across_batches(db, learner, backend, status):
+    from bot.services import memory, proactive
+    from bot.db.models import Initiative, MemoryFact
+    rows = await turns(db, learner, text='I love cycling.')
+    backend.facts = [dict(source_turn_id=rows[0].id, quote=rows[0].user_text, kind='interest', sensitive=False,
+                         topic='cycling')]
+    await memory.refresh(db, learner, now=NOW)
+    first = await db.scalar(select(MemoryFact))
+    key = first.reason_key
+    db.add(Initiative(user_id=learner.id, local_day='2026-11-10', slot=0, status=status, reason_key=key,
+                      scheduled_at=NOW, window_end=NOW + timedelta(hours=1), sent_at=NOW))
+    await db.commit()
+    more = await turns(db, learner, text='Cycling is my favourite hobby.', when=NOW + timedelta(hours=3))
+    backend.facts = [dict(source_turn_id=more[0].id, quote=more[0].user_text, kind='interest', sensitive=False,
+                         topic='biking')]
+    await memory.refresh(db, learner, now=NOW + timedelta(hours=4))
+    facts = list(await db.scalars(select(MemoryFact)))
+    assert len(facts) == 1 and facts[0].reason_key == key
+    assert facts[0].quote == more[0].user_text  # refreshed evidence, stable identity
+    key_now, reason = await proactive._reason(db, learner, NOW + timedelta(hours=4))
+    assert reason is None and key_now == 'practice'
+    assert key in backend.calls[-1]['prompt'] and 'I love cycling.' in backend.calls[-1]['prompt']
+
+
+@pytest.mark.asyncio
+async def test_expired_stored_memory_and_view_disappear_without_new_turns(db, learner, backend):
+    from bot.services import memory
+    from bot.handlers import companion
+    rows = await turns(db, learner, text='I have an interview tomorrow.')
+    backend.facts = [dict(source_turn_id=rows[0].id, quote=rows[0].user_text, kind='event', sensitive=False)]
+    await memory.refresh(db, learner, now=NOW)
+    later = NOW + timedelta(days=8)
+    assert 'interview' in await memory.context(db, learner, now=NOW)
+    assert not await memory.refresh(db, learner, force=True, now=later)
+    assert await memory.context(db, learner, now=later) is None
+    assert 'interview' not in await companion.memory_text(db, learner, now=later)
+
+
+@pytest.mark.asyncio
+async def test_very_old_unprocessed_recent_evidence_is_not_current_memory(db, learner):
+    from bot.services import memory
+    await turns(db, learner, n=1, text='My meeting is tomorrow.', when=NOW - timedelta(days=30))
+    assert await memory.context(db, learner, now=NOW) is None
+
+
+@pytest.mark.asyncio
+async def test_history_is_bounded_in_sql_and_chronological_provider_budget(db, learner):
+    from bot.services import proactive, conversation
+    from bot.db.models import Initiative
+    convo = Session(user_id=learner.id, persona_key='emma')
+    db.add(convo)
+    await db.flush()
+    for n in range(70):
+        at = NOW - timedelta(days=70 - n)
+        db.add(Initiative(user_id=learner.id, session_id=convo.id, local_day=at.date().isoformat(), slot=0,
+                          scheduled_at=at, sent_at=at, window_end=at + timedelta(hours=1), status='sent',
+                          text=f'old invitation {n}'))
+    for n in range(12):
+        db.add(Turn(user_id=learner.id, session_id=convo.id, modality='text', user_text=f'answer {n}',
+                    assistant_text=f'reply {n}', created_at=NOW - timedelta(hours=12 - n)))
+    await db.commit()
+    sent = await proactive.history(db, convo.id)
+    assert len(sent) <= 24 and sent[-1].text == 'old invitation 69'
+    past = list(await db.scalars(select(Turn).order_by(Turn.id)))
+    messages = conversation._build_history(convo, past, 'my current reply', initiatives=sent)
+    assert len(messages) <= 25
+    assert messages[-1]['content'] == 'my current reply'
+    assert 'old invitation 69' not in str(messages)  # old prompts do not displace recent responses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('question', ['How did your successful interview go?', 'How was your interview yesterday?',
+                                     'Are you ready for your interview on Friday?'])
+async def test_event_opener_rejects_unreported_outcome_or_date_assumptions(db, learner, monkeypatch, question):
+    from bot.services import companion_opener
+    from bot import personas
+    fact = SimpleNamespace(source_turn_id=3, quote='I have an interview next week.', kind='event', mentioned_at=NOW)
+    class Backend:
+        async def complete_json(self, **kwargs):
+            return kwargs['schema'](source_turn_id=3, question=question, supported=True,
+                                    unsupported_assumptions=[]), Usage(5, 2)
+    monkeypatch.setattr(llm, 'get_backend', lambda: Backend())
+    result, usage = await companion_opener.generate(learner, personas.get('emma'), fact, now=NOW)
+    assert result == companion_opener.fallback('event') and usage.input_tokens == 5
+
+
+@pytest.mark.asyncio
+async def test_semantic_inventory_reuses_id_without_shared_vocabulary(db, learner, backend):
+    from bot.services import memory
+    from bot.db.models import MemoryFact
+    first = await turns(db, learner, text='I spend weekends watching birds.')
+    backend.facts = [dict(source_turn_id=first[0].id, quote=first[0].user_text, topic='birdwatching',
+                         kind='interest', sensitive=False)]
+    await memory.refresh(db, learner, now=NOW)
+    old = await db.scalar(select(MemoryFact))
+    key = old.reason_key
+    second = await turns(db, learner, text='Ornithology fascinates me.', when=NOW + timedelta(hours=1))
+    backend.facts = [dict(source_turn_id=second[0].id, quote=second[0].user_text, topic='ornithology',
+                         existing_reason_key=key, kind='interest', sensitive=False)]
+    await memory.refresh(db, learner, now=NOW + timedelta(hours=2))
+    facts = list(await db.scalars(select(MemoryFact)))
+    assert len(facts) == 1 and facts[0].reason_key == key and facts[0].quote == second[0].user_text
+
+
+@pytest.mark.asyncio
+async def test_latest_delivered_initiative_survives_shared_history_budget(db, learner):
+    from bot.services import conversation
+    past = await turns(db, learner, n=12)
+    convo = await db.get(Session, past[0].session_id)
+    latest = SimpleNamespace(sent_at=NOW, id=99, text='The latest question you are answering')
+    messages = conversation._build_history(convo, past, 'Yes', initiatives=[latest])
+    assert len(messages) <= 25
+    assert messages[-2]['content'] == latest.text

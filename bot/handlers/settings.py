@@ -34,7 +34,7 @@ async def cmd_settings(message: Message, user: User) -> None:
 
 @router.callback_query(SettingsCB.filter())
 async def open_section(
-    query: CallbackQuery, callback_data: SettingsCB, user: User
+    query: CallbackQuery, callback_data: SettingsCB, user: User, session: DbSession
 ) -> None:
     await query.answer()
     if not isinstance(query.message, Message):
@@ -60,7 +60,7 @@ async def open_section(
         await query.message.edit_text(summary(user), reply_markup=companion_kb(user))
     elif callback_data.section == "memory":
         from bot.handlers.companion import memory_kb, memory_text
-        await query.message.edit_text(memory_text(user), reply_markup=memory_kb())
+        await query.message.edit_text(await memory_text(session, user), reply_markup=memory_kb())
 
 
 # These handlers carry no state filter on purpose: onboarding registers its own

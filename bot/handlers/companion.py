@@ -40,13 +40,15 @@ def timezone_kb(limit=0):
     kb = InlineKeyboardBuilder()
     for label, name in (("UTC", "UTC"), ("Москва", "Europe/Moscow"), ("Берлин", "Europe/Berlin"),
                         ("Алматы", "Asia/Almaty"), ("Токио", "Asia/Tokyo"), ("Нью-Йорк", "America/New_York")):
-        kb.button(text=label, callback_data=CompanionCB(action="setzone", value=name, limit=limit))
+        # Keep callback shape compatible with already-sent keyboards, but a
+        # zone selection never carries consent from another point in time.
+        kb.button(text=label, callback_data=CompanionCB(action="setzone", value=name))
     kb.adjust(2)
     return kb.as_markup()
 
 
-def memory_text(user):
-    stored = html.escape((user.memory_summary or "Пока ничего не сохранено.")[:3200])
+async def memory_text(db, user, *, now=None):
+    stored = html.escape((await memory.stored_context(db, user, now=now) or "Пока ничего не сохранено.")[:3200])
     return ("🧠 <b>Память собеседника</b>\n\n" + stored + "\n\n"
             "Сохраняю подтверждённые реплики, чтобы продолжать темы. "
             "Очистка удалит заметки и исключит старую историю из будущего построения памяти. "
@@ -67,8 +69,8 @@ async def cmd_companion(message: Message, user: User):
 
 
 @router.message(Command("memory"))
-async def cmd_memory(message: Message, user: User):
-    await message.answer(memory_text(user), reply_markup=memory_kb())
+async def cmd_memory(message: Message, session: AsyncSession, user: User):
+    await message.answer(await memory_text(session, user), reply_markup=memory_kb())
 
 
 @router.message(Command("forget"))
@@ -109,8 +111,8 @@ async def choose(query: CallbackQuery, callback_data: CompanionCB, session: Asyn
         if not user.timezone_confirmed:
             await query.message.edit_text(
                 "Сначала выбери часовой пояс: Telegram не сообщает местное время. "
-                "Выбор включит обращения. Другой пояс: /timezone Europe/Paris или /timezone UTC+05:30, "
-                "затем нажми «Пиши мне первым» ещё раз.", reply_markup=timezone_kb(limit))
+                "После выбора нажми «Пиши мне первым» или «До 1 в день» ещё раз. "
+                "Другой пояс: /timezone Europe/Paris или /timezone UTC+05:30.", reply_markup=timezone_kb())
             return
         await proactive.configure(session, user, limit=limit)
     elif action == "off":
@@ -123,14 +125,14 @@ async def choose(query: CallbackQuery, callback_data: CompanionCB, session: Asyn
         return
     elif action == "setzone":
         try:
-            await proactive.configure(session, user, limit=callback_data.limit, timezone_name=callback_data.value)
+            await proactive.configure(session, user, limit=user.proactive_limit, timezone_name=callback_data.value)
         except ValueError:
             await query.message.answer("Не удалось сохранить настройку. Открой /settings ещё раз.")
             return
     elif action in ("memory", "clear"):
         if action == "clear":
             await memory.clear(session, user)
-        await query.message.edit_text(memory_text(user), reply_markup=memory_kb())
+        await query.message.edit_text(await memory_text(session, user), reply_markup=memory_kb())
         return
     elif action != "back":
         return

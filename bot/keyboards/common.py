@@ -149,6 +149,8 @@ def settings_kb() -> InlineKeyboardMarkup:
     kb.button(text="🎭 Собеседник", callback_data=SettingsCB(section="persona"))
     kb.button(text="📈 Уровень", callback_data=SettingsCB(section="level"))
     kb.button(text="🎯 Строгость правок", callback_data=SettingsCB(section="style"))
+    kb.button(text="💬 Пиши мне первым", callback_data=SettingsCB(section="companion"))
+    kb.button(text="🧠 Память: посмотреть и очистить", callback_data=SettingsCB(section="memory"))
     kb.adjust(1)
     return kb.as_markup()
 

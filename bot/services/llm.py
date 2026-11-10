@@ -80,6 +80,14 @@ async def tutor_reply(
         topic_goal=topic_goal,
         care=care,
     )
+    history = list(history)
+    # Some providers require a user first. Keep the genuinely delivered
+    # assistant opener as system context instead of inventing a user turn.
+    leading = []
+    while history and history[0]["role"] == "assistant":
+        leading.append(history.pop(0)["content"])
+    if leading:
+        system += "\nPreviously delivered AI partner messages:\n" + "\n".join(leading)
     return await get_backend().complete(system=system, messages=history, max_tokens=400)
 
 

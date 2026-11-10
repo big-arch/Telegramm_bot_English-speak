@@ -9,6 +9,7 @@ would silently swallow every other feature — the single most common cause of
 from aiogram import Router
 
 from bot.handlers import (
+    companion,
     conversation,
     menu,
     photo,
@@ -23,6 +24,7 @@ from bot.handlers import (
 router = Router(name="root")
 
 router.include_router(start.router)
+router.include_router(companion.router)
 router.include_router(settings.router)
 router.include_router(review.router)
 router.include_router(progress.router)

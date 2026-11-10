@@ -64,3 +64,9 @@ class MenuCB(CallbackData, prefix="menu"):
 
 class TalkCB(CallbackData, prefix="talk"):
     tab: str  # scenes | topics
+
+
+class CompanionCB(CallbackData, prefix="cmp"):
+    action: str
+    value: str = ""
+    limit: int = 0

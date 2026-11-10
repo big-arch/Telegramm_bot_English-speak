@@ -55,6 +55,12 @@ async def open_section(
         for emoji, title, description in CORRECTION_STYLES.values():
             lines.append(f"{emoji} <b>{title}</b> — {description}")
         await query.message.edit_text("\n".join(lines), reply_markup=style_kb())
+    elif callback_data.section == "companion":
+        from bot.handlers.companion import companion_kb, summary
+        await query.message.edit_text(summary(user), reply_markup=companion_kb(user))
+    elif callback_data.section == "memory":
+        from bot.handlers.companion import memory_kb, memory_text
+        await query.message.edit_text(memory_text(user), reply_markup=memory_kb())
 
 
 # These handlers carry no state filter on purpose: onboarding registers its own

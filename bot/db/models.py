@@ -72,6 +72,16 @@ class User(Base):
     # feeling like they reset every time — the #1 complaint about every
     # competitor in this space.
     memory_summary: Mapped[str | None] = mapped_column(Text)
+    # Existing UTC defaults are not evidence of a timezone choice or consent.
+    timezone_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    proactive_limit: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
+    proactive_paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    proactive_unanswered: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
+    last_substantive_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    memory_watermark: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    memory_cursor: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    memory_refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    memory_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     sessions: Mapped[list["Session"]] = relationship(back_populates="user")
 
@@ -348,3 +358,44 @@ class UsageDay(Base):
     review_opens: Mapped[int] = mapped_column(Integer, default=0)
 
     __table_args__ = (UniqueConstraint("user_id", "day", name="uq_usage_user_day"),)
+
+
+class MemoryFact(Base):
+    """Verbatim learner evidence. Never a paraphrase promoted to a fact."""
+    __tablename__ = "memory_facts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    source_turn_id: Mapped[int] = mapped_column(ForeignKey("turns.id", ondelete="CASCADE"))
+    quote: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(16))
+    reason_key: Mapped[str] = mapped_column(String(64))
+    mentioned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (UniqueConstraint("user_id", "reason_key", name="uq_memory_reason"),)
+
+
+class Initiative(Base):
+    """Durable slot reservation and outgoing journal, separate from learning turns."""
+    __tablename__ = "initiatives"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    local_day: Mapped[str] = mapped_column(String(10))
+    slot: Mapped[int] = mapped_column(SmallInteger)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(8), default="pending")
+    timezone_name: Mapped[str | None] = mapped_column(String(64))
+    reason_key: Mapped[str | None] = mapped_column(String(64))
+    text: Mapped[str | None] = mapped_column(Text)
+    persona_key: Mapped[str | None] = mapped_column(String(16))
+    session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id", ondelete="SET NULL"), index=True)
+    telegram_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _ts()
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        UniqueConstraint("user_id", "local_day", "slot", name="uq_initiative_slot"),
+        Index("ix_initiatives_status_schedule", "status", "scheduled_at"),
+    )

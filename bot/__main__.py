@@ -34,6 +34,7 @@ from bot.db.repositories import UserRepo
 from bot.handlers import router as root_router
 from bot.middlewares import DbSessionMiddleware, ThrottlingMiddleware, UserMiddleware
 from bot.texts import ERROR_GENERIC
+from bot.services import proactive
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ def preflight() -> None:
         "sqlite" if settings.is_sqlite else "postgres",
         "webhook" if settings.use_webhook else "polling",
     )
+    logger.info("companion: enabled=%s; memory worker=on; requires always-on host and one replica", settings.proactive_enabled)
 
     if settings.use_webhook and settings.is_sqlite:
         # Hosts that sleep an idle service also tend to wipe local disk. A
@@ -146,7 +148,7 @@ def build_dispatcher() -> Dispatcher:
 
 async def run_polling(bot: Bot, dp: Dispatcher) -> None:
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), close_bot_session=False)
 
 
 def webhook_url() -> str:
@@ -180,6 +182,36 @@ async def _install_home_button(bot: Bot) -> None:
         logger.exception("could not install the home menu button")
 
 
+async def _stop_task(task) -> None:
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        logger.warning("background task stopped with error=%s", type(exc).__name__)
+
+
+def attach_companion_worker(app: web.Application, bot: Bot) -> None:
+    task = None
+
+    async def shutdown(application):
+        if task is not None:
+            await _stop_task(task)
+
+    async def lifecycle(application):
+        nonlocal task
+        task = asyncio.create_task(proactive.run(bot), name="companion-worker")
+        try:
+            yield
+        finally:
+            await shutdown(application)
+    app.cleanup_ctx.append(lifecycle)
+    # aiogram closes its Telegram session during on_shutdown, before aiohttp's
+    # cleanup contexts. Register first so transport remains open until joined.
+    app.on_shutdown.append(shutdown)
+
+
 def build_app(bot: Bot, dp: Dispatcher, secret: str) -> web.Application:
     from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
@@ -204,6 +236,7 @@ def build_app(bot: Bot, dp: Dispatcher, secret: str) -> web.Application:
         return web.json_response({"ok": True})
 
     app = web.Application()
+    attach_companion_worker(app, bot)
     # Two plain endpoints: the platform's health probe, and something to ping
     # if you want to keep a sleep-on-idle host awake.
     app.router.add_get("/", health)
@@ -251,20 +284,23 @@ def run_polling_with_health(bot: Bot, dp: Dispatcher) -> None:
         return web.json_response({"ok": True, "mode": "polling"})
 
     app = web.Application()
+    attach_companion_worker(app, bot)
     app.router.add_get("/", health)
     app.router.add_get("/healthz", health)
 
+    polling_task = None
+
     async def on_startup(application: web.Application) -> None:
+        nonlocal polling_task
         await bot.delete_webhook(drop_pending_updates=True)
         await bot.set_my_commands(COMMANDS)
-        application["polling"] = asyncio.create_task(
-            dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        polling_task = asyncio.create_task(
+            dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), close_bot_session=False)
         )
 
     async def on_cleanup(application: web.Application) -> None:
-        task = application.get("polling")
-        if task is not None:
-            task.cancel()
+        if polling_task is not None:
+            await _stop_task(polling_task)
         await bot.session.close()
         await engine.dispose()
 
@@ -276,9 +312,11 @@ def run_polling_with_health(bot: Bot, dp: Dispatcher) -> None:
 
 async def _polling_main(bot: Bot, dp: Dispatcher) -> None:
     await bot.set_my_commands(COMMANDS)
+    worker = asyncio.create_task(proactive.run(bot), name="companion-worker")
     try:
         await run_polling(bot, dp)
     finally:
+        await _stop_task(worker)
         await bot.session.close()
         await engine.dispose()
 

@@ -27,7 +27,7 @@ from bot.db.models import ErrorRecord, Session, Topic, Turn, User
 from bot.db.repositories import ErrorRepo, SessionRepo, TopicRepo, TurnRepo, UsageRepo
 from bot.keyboards.common import debrief_kb, opening_kb, reader_kb
 from bot.services import conversation as convo_service
-from bot.services import feedback, fluency, hints, images, llm, portraits, stt, vision, wellbeing
+from bot.services import feedback, fluency, hints, images, llm, memory, portraits, stt, vision, wellbeing
 from bot.handlers import roleplay
 from bot.services.speak import send_spoken
 from bot.texts import (
@@ -651,6 +651,7 @@ async def _debrief(message: Message, session: DbSession, user: User, bot: Bot) -
 
     turns = await repo.history(convo.id, limit=100)
     if len(turns) < MIN_TURNS_FOR_DEBRIEF:
+        await memory.refresh(session, user, force=True)
         await repo.finish(convo, summary=None, accuracy=None, wpm=None)
         await message.answer(SESSION_TOO_SHORT)
         return
@@ -695,24 +696,7 @@ async def _debrief(message: Message, session: DbSession, user: User, bot: Bot) -
                 _metrics_of(voice_turns[-1]), _metrics_of(previous)
             )
 
-    # Roll the conversation into persistent memory. This is the step that makes
-    # the next session continue rather than restart — the whole differentiator.
-    topic = await _topic_of(session, convo)
-    transcript: list[dict] = []
-    for turn in turns:
-        transcript.append({"role": "learner", "content": turn.user_text})
-        transcript.append({"role": "tutor", "content": turn.assistant_text})
-
-    try:
-        memory = await llm.summarise_session(
-            previous_memory=user.memory_summary,
-            transcript=transcript,
-            topic=topic.title_en if topic else None,
-        )
-        if memory:
-            user.memory_summary = memory
-    except Exception:
-        logger.exception("memory summarisation failed for user %s", user.tg_id)
+    await memory.refresh(session, user, force=True)
 
     await repo.finish(convo, summary=None, accuracy=accuracy, wpm=wpm)
 

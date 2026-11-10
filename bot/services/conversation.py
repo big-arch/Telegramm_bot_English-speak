@@ -19,7 +19,8 @@ from bot import personas as personas_mod
 from bot import scenarios as scenarios_mod
 from bot.db.models import ErrorRecord, Session, Topic, Turn, User
 from bot.db.repositories import CardRepo, ErrorRepo, SessionRepo, TurnRepo, UsageRepo
-from bot.services import images, llm, roleplay, vision, wellbeing
+from bot.services import images, llm, memory, proactive, roleplay, vision, wellbeing
+from bot.services.companion_time import utc
 from bot.services.backends import Usage
 from bot.services.fluency import FluencyMetrics
 
@@ -41,8 +42,12 @@ class TurnResult:
     scenario_complete: bool = False
 
 
-def _build_history(convo: Session, past: list[Turn], current_text: str) -> list[dict]:
-    """Messages for the Messages API. Must start with `user` and alternate."""
+def _build_history(convo: Session, past: list[Turn], current_text: str, *, initiatives=None) -> list[dict]:
+    """Merge delivered assistant events with real exchanges chronologically.
+
+    Existing topic openers retain their legacy shape. An initiative never
+    manufactures a learner utterance; the LLM adapter handles leading context.
+    """
     history: list[dict] = []
 
     if convo.opening_line:
@@ -50,10 +55,14 @@ def _build_history(convo: Session, past: list[Turn], current_text: str) -> list[
         history.append({"role": "user", "content": "Let's start."})
         history.append({"role": "assistant", "content": convo.opening_line})
 
-    for turn in past:
-        if turn.user_text:
-            history.append({"role": "user", "content": turn.user_text})
-            history.append({"role": "assistant", "content": turn.assistant_text})
+    events = [(utc(turn.created_at), 0, turn.id, turn) for turn in past]
+    events += [(utc(row.sent_at), 1, row.id, row) for row in initiatives or []]
+    for _, kind, _, event in sorted(events, key=lambda item: item[:3]):
+        if kind == 0 and event.user_text:
+            history.append({"role": "user", "content": event.user_text})
+            history.append({"role": "assistant", "content": event.assistant_text})
+        elif kind == 1 and event.text:
+            history.append({"role": "assistant", "content": event.text})
 
     history.append({"role": "user", "content": current_text})
     return history
@@ -86,7 +95,7 @@ async def process_turn(
 
     past = await session_repo.history(convo.id, limit=HISTORY_TURNS)
     current = vision.as_history_note(photo_description) if is_photo else text
-    history = _build_history(convo, past, current)
+    history = _build_history(convo, past, current, initiatives=await proactive.history(db, convo.id))
 
     recent = await error_repo.recent_categories(user.id)
     weak = [category for category, _ in recent.most_common(3)]
@@ -109,7 +118,7 @@ async def process_turn(
         persona_accent=persona.accent,
         level=user.productive_level,
         correction_style=user.correction_style,
-        memory=user.memory_summary,
+        memory=await memory.context(db, user),
         weak_categories=weak,
         topic_goal=goal,
         care=care,
@@ -220,6 +229,9 @@ async def process_turn(
 
     _nudge_level(user, assessment)
 
+    if not is_photo and text.strip():
+        await proactive.note_reply(db, user)
+
     await UsageRepo(db).bump(
         user_id=user.id,
         day=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
@@ -234,6 +246,9 @@ async def process_turn(
     # One commit per unit of work: the turn, its errors, its cards and the
     # counters land together or not at all.
     await db.commit()
+
+    # Optional memory work cannot roll back the already-saved main exchange.
+    await memory.refresh(db, user)
 
     return TurnResult(
         reply=reply,

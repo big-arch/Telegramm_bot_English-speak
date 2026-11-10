@@ -85,6 +85,12 @@ class Settings(BaseSettings):
     webhook_secret: SecretStr | None = None
     port: int = 8000
 
+    # Sends require both this host switch AND individual opt-in plus zone.
+    # Memory idle refresh still runs with outgoing initiatives disabled.
+    proactive_enabled: bool = False
+    companion_timeout_seconds: float = Field(default=20.0, gt=0, le=60)
+    proactive_tick_seconds: float = Field(default=30.0, gt=0, le=60)
+
     # Render injects this into every web service. Picking it up automatically
     # removes a whole deployment step — and with it the most common way to end
     # up with a silent bot: deploying, forgetting to paste the URL back in, and

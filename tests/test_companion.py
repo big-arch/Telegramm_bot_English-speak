@@ -869,3 +869,43 @@ async def test_latest_delivered_initiative_survives_shared_history_budget(db, le
     messages = conversation._build_history(convo, past, 'Yes', initiatives=[latest])
     assert len(messages) <= 25
     assert messages[-2]['content'] == latest.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('question', [
+    'How did your successful interview go?',
+    'How do you feel after your failed interview?',
+    'Congratulations on your interview, what comes next?',
+    'How do you feel now that you won the role?',
+    'What comes next after you passed the interview?',
+    'What would you change after the interview went badly?',
+])
+async def test_past_event_opener_never_promotes_occurrence_to_outcome(db, learner, monkeypatch, question):
+    from bot.services import companion_opener
+    from bot import personas
+    fact = SimpleNamespace(source_turn_id=3, quote='I attended an interview.', kind='event', mentioned_at=NOW)
+    class Backend:
+        async def complete_json(self, **kwargs):
+            return kwargs['schema'](source_turn_id=3, question=question, supported=True,
+                                    unsupported_assumptions=[]), Usage(5, 2)
+    monkeypatch.setattr(llm, 'get_backend', lambda: Backend())
+    result, usage = await companion_opener.generate(learner, personas.get('emma'), fact, now=NOW)
+    assert not companion_opener.safe_event_question(question, fact)
+    assert result == companion_opener.fallback('event')
+    assert usage.input_tokens == 5 and usage.output_tokens == 2
+
+
+@pytest.mark.asyncio
+async def test_past_event_opener_allows_neutral_followup_without_asserted_outcome(db, learner, monkeypatch):
+    from bot.services import companion_opener
+    from bot import personas
+    fact = SimpleNamespace(source_turn_id=3, quote='I attended an interview.', kind='event', mentioned_at=NOW)
+    question = 'How did the interview go?'
+    class Backend:
+        async def complete_json(self, **kwargs):
+            return kwargs['schema'](source_turn_id=3, question=question, supported=True,
+                                    unsupported_assumptions=[]), Usage(5, 2)
+    monkeypatch.setattr(llm, 'get_backend', lambda: Backend())
+    result, usage = await companion_opener.generate(learner, personas.get('emma'), fact, now=NOW)
+    assert companion_opener.safe_event_question(question, fact)
+    assert result == question and usage.input_tokens == 5

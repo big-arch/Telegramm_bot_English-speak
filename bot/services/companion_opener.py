@@ -13,7 +13,10 @@ from bot.services.companion_time import utc
 logger = logging.getLogger(__name__)
 
 _PAST_EVENT = re.compile(r"\b(?:(?:i|we) (?:had|attended|finished|completed|went|did)|my \w+ was)\b", re.I)
-_OUTCOME_PREMISE = re.compile(r"\b(?:how (?:did|was|were)|congrat\w*|success\w*|went|won|passed)\b", re.I)
+_OCCURRENCE_PREMISE = re.compile(r"\b(?:how (?:did|was|were)|went)\b", re.I)
+_OUTCOME_PREMISE = re.compile(
+    r"\b(?:congrat\w*|(?:un)?success\w*|succeed\w*|fail\w*|won|win(?:ning)?|"
+    r"pass(?:ed|ing)?|victory|lost|loss|went (?:well|badly|great|poorly))\b", re.I)
 _PRECISE_TIME = re.compile(
     r"\b(?:today|tomorrow|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
     r"january|february|march|april|may|june|july|august|september|october|november|december)\b|\d", re.I)
@@ -27,7 +30,12 @@ def safe_event_question(question, fact):
     # question is safer than asserting a new precise/relative time.
     if _PRECISE_TIME.search(question):
         return False
-    if _OUTCOME_PREMISE.search(question) and not _PAST_EVENT.search(fact.quote):
+    # Occurrence and outcome are independent evidence. Even confirmed past
+    # attendance cannot authorize success/failure or congratulatory premises.
+    # Keep generated questions neutral instead of inferring an outcome.
+    if _OUTCOME_PREMISE.search(question):
+        return False
+    if _OCCURRENCE_PREMISE.search(question) and not _PAST_EVENT.search(fact.quote):
         return False
     return True
 
@@ -62,8 +70,10 @@ async def generate(user, persona, fact, *, now):
                     "a relevant next question. For an event use mention time and current time, but never invent "
                     "an exact date, completion, outcome, emotion or circumstance. Relative or unclear dates do "
                     "not establish that an event occurred: prefer preparation or a temporally neutral question. "
-                    "Never assert success/failure or ask how an event went unless its occurrence is explicitly "
-                    "confirmed by the evidence. If a premise is uncertain, remove it or supported=false."),
+                    "Ask how an event went only when its occurrence is explicitly confirmed by the evidence. "
+                    "Occurrence does not establish an outcome: never assert success, failure, winning, passing "
+                    "or congratulations. Keep the question neutral even when attendance is confirmed. "
+                    "If a premise is uncertain, remove it or supported=false."),
             prompt=json.dumps({"source_turn_id": fact.source_turn_id, "quote": fact.quote,
                                "kind": fact.kind, "mentioned_at": utc(fact.mentioned_at).isoformat(),
                                "now": utc(now).isoformat()}, ensure_ascii=False),

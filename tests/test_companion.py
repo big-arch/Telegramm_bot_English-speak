@@ -471,7 +471,7 @@ async def test_actual_webhook_shutdown_stops_worker_before_bot_transport(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_process_turn_refreshes_memory_without_finish_and_recent_evidence_reaches_reply(db, learner, monkeypatch):
+async def test_worker_refreshes_five_turn_memory_without_finish_and_recent_evidence_reaches_reply(db, learner, monkeypatch):
     from bot.services import conversation, memory
     captured = []
     class Backend:
@@ -491,6 +491,10 @@ async def test_process_turn_refreshes_memory_without_finish_and_recent_evidence_
     for _ in range(5):
         await conversation.process_turn(db, user=learner, convo=convo, topic=None,
                                         text="I love cycling.", modality="text")
+    assert learner.memory_summary is None
+    from bot.services import proactive
+    await proactive.tick(SimpleNamespace(send_message=AsyncMock()))
+    await db.refresh(learner)
     assert learner.memory_summary and "cycling" in learner.memory_summary
     assert "Learner recently said" in captured[1]["system"]
     assert learner.proactive_unanswered == 0 and learner.last_substantive_at
@@ -909,3 +913,48 @@ async def test_past_event_opener_allows_neutral_followup_without_asserted_outcom
     result, usage = await companion_opener.generate(learner, personas.get('emma'), fact, now=NOW)
     assert companion_opener.safe_event_question(question, fact)
     assert result == question and usage.input_tokens == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['sent', 'unknown', 'recovered'])
+async def test_stale_two_session_outgoing_claim_sends_once(db, learner, backend, monkeypatch, outcome):
+    from bot.db.models import Initiative
+    from bot.services import proactive
+    monkeypatch.setattr(settings, 'proactive_enabled', True)
+    await opt_in(db, learner)
+    row = await due_slot(db, learner)
+    convo = Session(user_id=learner.id, persona_key=learner.persona_key)
+    db.add(convo)
+    await db.flush()
+    row.session_id = convo.id
+    row.text = 'What would you like to practise?'
+    row.reason_key = 'practice'
+    row.persona_key = learner.persona_key
+    await db.commit()
+    async with sessionmaker() as stale:
+        stale_user = await stale.get(User, learner.id)
+        stale_row = await stale.get(Initiative, row.id)
+        # Both sessions pass all reads. Consume the slot in the other session
+        # immediately before this stale session's conditional send claim.
+        monkeypatch.setattr(proactive, '_eligible', AsyncMock(return_value=True))
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1)))
+        if outcome == 'unknown':
+            bot.send_message.side_effect = OSError('unknown delivery')
+        consumed = False
+        async def reason(current_db, *args):
+            nonlocal consumed
+            if current_db is stale and not consumed:
+                consumed = True
+                if outcome == 'recovered':
+                    row.status = 'sending'
+                    row.sent_at = NOW
+                    await db.commit()
+                    await proactive.recover(db)
+                else:
+                    await proactive._send(db, learner, row, bot, NOW)
+            return 'practice', None
+        monkeypatch.setattr(proactive, '_reason', reason)
+        await proactive._send(stale, stale_user, stale_row, bot, NOW)
+        assert bot.send_message.await_count == (0 if outcome == 'recovered' else 1)
+        await db.refresh(row)
+        assert row.status == ('sent' if outcome == 'sent' else 'unknown')

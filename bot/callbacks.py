@@ -70,3 +70,7 @@ class CompanionCB(CallbackData, prefix="cmp"):
     action: str
     value: str = ""
     limit: int = 0
+
+
+class RecoverCB(CallbackData, prefix="recover"):
+    record_id: int

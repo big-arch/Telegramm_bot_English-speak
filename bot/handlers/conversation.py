@@ -8,26 +8,29 @@ result.
 
 from __future__ import annotations
 
+import asyncio
 import html
+import json
+from contextlib import suppress
 import logging
 from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession as DbSession
 
 from bot import personas as personas_mod
 from bot import scenarios as scenarios_mod
-from bot.callbacks import FinishCB, HintCB, TopicCB
+from bot.callbacks import FinishCB, HintCB, TopicCB, RecoverCB
 from bot.config import settings
-from bot.db.models import ErrorRecord, Session, Topic, Turn, User
+from bot.db.models import ErrorRecord, IncomingTurn, Session, Topic, Turn, User
 from bot.db.repositories import ErrorRepo, SessionRepo, TopicRepo, TurnRepo, UsageRepo
 from bot.keyboards.common import debrief_kb, opening_kb, reader_kb
 from bot.services import conversation as convo_service
-from bot.services import feedback, fluency, hints, images, llm, memory, portraits, stt, vision, wellbeing
+from bot.services import feedback, fluency, hints, images, llm, memory, portraits, recovery, stt, vision, wellbeing
 from bot.handlers import roleplay
 from bot.services.speak import send_spoken
 from bot.texts import (
@@ -207,12 +210,16 @@ async def _reply(
     """
     if photo_query:
         sent = False
-        url = await images.find(photo_query)
+        try:
+            url = await asyncio.wait_for(images.find(photo_query), timeout=settings.companion_timeout_seconds)
+        except Exception as exc:
+            logger.warning("optional image lookup failed error=%s", type(exc).__name__)
+            url = None
         if url:
             try:
-                await bot.send_photo(chat_id, url)
+                await asyncio.wait_for(bot.send_photo(chat_id, url), timeout=settings.delivery_timeout_seconds)
                 sent = True
-            except TelegramAPIError:
+            except (TelegramAPIError, TimeoutError):
                 # Telegram fetches the URL itself and sometimes refuses one.
                 logger.info("could not send photo for %r", photo_query)
         if not sent:
@@ -220,7 +227,9 @@ async def _reply(
             # the tutor has probably just said one was coming. Saying nothing
             # makes it look broken; owning it turns the miss into the better
             # exercise — they describe it instead.
-            await bot.send_message(chat_id, PHOTO_NOT_FOUND)
+            with suppress(TelegramAPIError, TimeoutError):
+                await asyncio.wait_for(bot.send_message(chat_id, PHOTO_NOT_FOUND),
+                                       timeout=settings.delivery_timeout_seconds)
 
     persona = personas_mod.get(convo.persona_key)
     await send_spoken(
@@ -296,65 +305,10 @@ async def on_voice(message: Message, session: DbSession, user: User, bot: Bot) -
         await message.answer(VOICE_TOO_LONG.format(limit=settings.max_voice_seconds))
         return
 
-    if settings.free_daily_turns:
-        used = await UsageRepo(session).voice_turns_today(user.id, _today())
-        if used >= settings.free_daily_turns:
-            await message.answer(DAILY_LIMIT_REACHED.format(limit=settings.free_daily_turns))
-            return
-
-    status = await message.answer(LISTENING)
-
-    try:
-        file = await bot.get_file(voice.file_id)
-        buffer = await bot.download_file(file.file_path)
-        audio = buffer.read() if buffer is not None else b""
-    except Exception:
-        logger.exception("voice download failed for user %s", user.tg_id)
-        await status.edit_text(ERROR_GENERIC)
-        return
-
-    transcript = await stt.transcribe(audio, filename=f"{voice.file_unique_id}.ogg")
-    if transcript is None or transcript.is_empty:
-        await status.edit_text(TRANSCRIBE_FAILED)
-        return
-
-    metrics = fluency.compute(transcript.words, transcript.duration or voice.duration)
-
-    # Show the transcript straight away: it is the fastest, cheapest feedback
-    # there is, and it tells the learner what was actually heard.
-    await status.edit_text(f"{_heard(transcript.text)}\n\n{THINKING}")
-
-    if await _crisis_handled(message, user, transcript.text):
-        await status.edit_text(_heard(transcript.text))
-        return
-
-    convo = await _ensure_session(session, user)
-    topic = await _topic_of(session, convo)
-
-    try:
-        result = await convo_service.process_turn(
-            session,
-            user=user,
-            convo=convo,
-            topic=topic,
-            text=transcript.text,
-            modality="voice",
-            metrics=metrics,
-        )
-    except Exception:
-        logger.exception("turn processing failed for user %s", user.tg_id)
-        await status.edit_text(ERROR_GENERIC)
-        return
-
-    await status.edit_text(_heard(transcript.text, result))
-    await _reply(
-        bot, session, chat_id=message.chat.id, convo=convo, user=user,
-        text=result.reply, photo_query=result.photo_query, turn_id=result.turn.id,
-    )
-    await roleplay.after_turn(
-        bot, chat_id=message.chat.id, convo=convo, learner_message_id=message.message_id,
-        goals_met=result.goals_met, complete=result.scenario_complete,
-    )
+    row = await recovery.receive(session, user, chat_id=message.chat.id,
+        message_id=message.message_id, modality="voice", metadata={
+            "file_id": voice.file_id, "unique_id": voice.file_unique_id, "duration": voice.duration})
+    await _resume(message, session, user, bot, row)
 
 
 # --------------------------------------------------------------------------- #
@@ -428,64 +382,10 @@ async def _talk_about_photo(
         await message.answer(PHOTO_TOO_BIG.format(mb=size / 1_000_000))
         return
 
-    status = await message.answer(LOOKING)
-
-    try:
-        file = await bot.get_file(file_id)
-        buffer = await bot.download_file(file.file_path)
-        image = buffer.read() if buffer is not None else b""
-    except Exception as exc:  # noqa: BLE001 - the reason is worth showing
-        logger.exception("photo download failed for user %s", user.tg_id)
-        await status.edit_text(
-            f"{ERROR_GENERIC}\n\n<code>download: {type(exc).__name__}: {exc}</code>"
-        )
-        return
-
-    description, _usage, notes = await vision.describe(image, mime=mime)
-    if not description:
-        # Every provider had its own reason and none of them reach the learner
-        # as a log line. Showing them is what turns "it doesn't work" into
-        # something anyone can act on — the lesson from the photo-sending bug.
-        logger.info("vision failed for user %s: %s", user.tg_id, "; ".join(notes))
-        report = "\n".join(f"• <code>{note}</code>" for note in notes)
-        await status.edit_text(f"{PHOTO_NOT_READABLE}\n\n{report}")
-        return
-
-    # A caption is usually a fragment rather than a sentence, so it is shown to
-    # the tutor but not graded — marking "my dog :)" as an error would be both
-    # wrong and discouraging.
-    caption = (message.caption or "").strip()
-    if caption:
-        description = f'{description}\n\nThey wrote with it: "{caption}"'
-
-    convo = await _ensure_session(session, user)
-    topic = await _topic_of(session, convo)
-
-    try:
-        result = await convo_service.process_turn(
-            session,
-            user=user,
-            convo=convo,
-            topic=topic,
-            text="",
-            modality="photo",
-            photo_description=description,
-            image_file_id=file_id,
-        )
-    except Exception:
-        logger.exception("photo turn failed for user %s", user.tg_id)
-        await status.edit_text(ERROR_GENERIC)
-        return
-
-    await status.delete()
-    await _reply(
-        bot, session, chat_id=message.chat.id, convo=convo, user=user,
-        text=result.reply, photo_query=result.photo_query, turn_id=result.turn.id,
-    )
-    await roleplay.after_turn(
-        bot, chat_id=message.chat.id, convo=convo, learner_message_id=message.message_id,
-        goals_met=result.goals_met, complete=result.scenario_complete,
-    )
+    row = await recovery.receive(session, user, chat_id=message.chat.id,
+        message_id=message.message_id, modality="photo", metadata={
+            "file_id": file_id, "mime": mime, "caption": (message.caption or "").strip()})
+    await _resume(message, session, user, bot, row)
 
 
 @router.message(F.audio | F.video_note | F.document)
@@ -509,39 +409,140 @@ async def on_text(message: Message, session: DbSession, user: User, bot: Bot) ->
     if await _crisis_handled(message, user, text):
         return
 
-    status = await message.answer(THINKING)
-    convo = await _ensure_session(session, user)
-    topic = await _topic_of(session, convo)
+    row = await recovery.receive(session, user, chat_id=message.chat.id,
+        message_id=message.message_id, modality="text", transcript=text)
+    await _resume(message, session, user, bot, row)
 
-    try:
-        result = await convo_service.process_turn(
-            session,
-            user=user,
-            convo=convo,
-            topic=topic,
-            text=text,
-            modality="text",
-        )
-    except Exception:
-        logger.exception("turn processing failed for user %s", user.tg_id)
-        await status.edit_text(ERROR_GENERIC)
-        return
 
-    # Their own message is already on screen, so only the native version is
-    # worth a line — and when there is none, the placeholder simply goes.
-    shown = _heard(text, result)
-    if "tg-spoiler" in shown:
-        await status.edit_text(shown.split("\n", 1)[1])
+def _recovery_kb(row):
+    label = ("Повторить распознавание" if row.modality == "voice" else "Повторить загрузку фото") if row.transcript is None else "Повторить ответ"
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text=label, callback_data=RecoverCB(record_id=row.id).pack())]])
+
+
+async def _recovery_notice(status, row):
+    if row.transcript is None:
+        text = TRANSCRIBE_FAILED if row.modality == "voice" else PHOTO_NOT_READABLE
+    elif row.state in ("sending", "unknown"):
+        text = ("Не удалось подтвердить отправку ответа. Текст сохранён. "
+                "Если ответ уже пришёл, повторять не нужно: кнопка может отправить его ещё раз.")
     else:
-        await status.delete()
-    await _reply(
-        bot, session, chat_id=message.chat.id, convo=convo, user=user,
-        text=result.reply, photo_query=result.photo_query, turn_id=result.turn.id,
-    )
-    await roleplay.after_turn(
-        bot, chat_id=message.chat.id, convo=convo, learner_message_id=message.message_id,
-        goals_met=result.goals_met, complete=result.scenario_complete,
-    )
+        text = "Не получилось ответить. Сообщение сохранено — попробуй ещё раз кнопкой ниже."
+    with suppress(TelegramAPIError):
+        await status.edit_text(text, reply_markup=_recovery_kb(row))
+
+
+async def _prepare_input(session, user, bot, row):
+    """Download/STT/vision can be retried separately until a transcript is saved."""
+    if row.transcript is not None:
+        return
+    await recovery.check_quota(session, user, row)
+    data = json.loads(row.input_json)
+    async def download():
+        file = await bot.get_file(data["file_id"])
+        buffer = await bot.download_file(file.file_path)
+        return buffer.read() if buffer is not None else b""
+    raw = await asyncio.wait_for(download(), timeout=settings.media_timeout_seconds)
+    if row.modality == "voice":
+        transcript = await asyncio.wait_for(stt.transcribe(raw,
+            filename=f'{data["unique_id"]}.ogg'), timeout=settings.media_timeout_seconds)
+        if transcript is None or transcript.is_empty:
+            raise ValueError("No intelligible transcript")
+        await recovery.save_transcript(session, user, row, transcript.text,
+            metrics=fluency.compute(transcript.words, transcript.duration or data["duration"]))
+    else:
+        description, _, _ = await asyncio.wait_for(vision.describe(raw, mime=data["mime"]),
+                                                   timeout=settings.media_timeout_seconds)
+        if not description:
+            raise ValueError("No image description")
+        if data.get("caption"):
+            description += f'\n\nThey wrote with it: "{data["caption"]}"'
+        await recovery.save_transcript(session, user, row, description)
+
+
+async def _resume(message, session, user, bot, row, *, explicit=False):
+    if row.state == "delivered":
+        return
+    status = await message.answer(LISTENING if row.modality == "voice" and row.transcript is None else THINKING)
+    if not explicit and row.state != "received":
+        await _recovery_notice(status, row)
+        return
+    try:
+        await _prepare_input(session, user, bot, row)
+    except recovery.QuotaReached:
+        await status.edit_text(DAILY_LIMIT_REACHED.format(limit=settings.free_daily_turns))
+        return
+    except Exception as exc:
+        await session.rollback()
+        await session.refresh(row)
+        await session.refresh(user)
+        row.state = "media_failed"
+        await session.commit()
+        logger.warning("incoming media failed id=%s error=%s", row.id, type(exc).__name__)
+        await _recovery_notice(status, row)
+        return
+    if row.modality != "photo" and await _crisis_handled(message, user, row.transcript):
+        row.state = "delivered"
+        await session.commit()
+        with suppress(TelegramAPIError):
+            await status.delete()
+        return
+    # A retry belongs to the original scene, even after another one was opened.
+    convo = await session.get(Session, row.session_id) if row.session_id else await _ensure_session(session, user)
+    if convo is None:
+        await _recovery_notice(status, row)
+        return
+    topic = await _topic_of(session, convo)
+    try:
+        result = await recovery.generate(session, user, row, convo=convo, topic=topic)
+    except recovery.QuotaReached:
+        await status.edit_text(DAILY_LIMIT_REACHED.format(limit=settings.free_daily_turns))
+        return
+    except Exception as exc:
+        logger.warning("incoming generation failed id=%s error=%s", row.id, type(exc).__name__)
+        await _recovery_notice(status, row)
+        return
+    # Status feedback is optional; its failure cannot prevent the saved reply.
+    with suppress(TelegramAPIError):
+        shown = _heard(row.transcript, result)
+        if row.modality == "voice":
+            await status.edit_text(shown)
+        elif row.modality == "text" and "tg-spoiler" in shown:
+            await status.edit_text(shown.split("\n", 1)[1])
+        else:
+            await status.delete()
+    async def send():
+        await _reply(bot, session, chat_id=row.chat_id, convo=convo, user=user,
+            text=result.reply, photo_query=result.photo_query, turn_id=result.turn.id)
+    delivered = await recovery.deliver(session, user, row, send, explicit=explicit)
+    if not delivered:
+        # A status may already have been deleted; send a new retry affordance.
+        status = await message.answer("Ответ сохранён.")
+        await _recovery_notice(status, row)
+        return
+    # Goal changes were committed with the Turn. Cosmetic scene updates follow
+    # confirmed primary delivery once; replay cannot award goals twice.
+    try:
+        await roleplay.after_turn(bot, chat_id=row.chat_id, convo=convo,
+            learner_message_id=row.message_id, goals_met=result.goals_met,
+            complete=result.scenario_complete)
+    except Exception as exc:
+        logger.warning("scene display failed id=%s error=%s", row.id, type(exc).__name__)
+
+
+@router.callback_query(RecoverCB.filter())
+async def retry_turn(query: CallbackQuery, callback_data: RecoverCB,
+                     session: DbSession, user: User, bot: Bot) -> None:
+    try:
+        row = await recovery.authorized(session, user, callback_data.record_id)
+    except PermissionError:
+        await query.answer("Это сообщение недоступно.", show_alert=True)
+        return
+    if not isinstance(query.message, Message) or query.message.chat.id != row.chat_id:
+        await query.answer("Открой кнопку в исходном чате.", show_alert=True)
+        return
+    await query.answer("Пробую ещё раз…")
+    await _resume(query.message, session, user, bot, row, explicit=True)
 
 
 # --------------------------------------------------------------------------- #

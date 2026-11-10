@@ -91,6 +91,12 @@ class Settings(BaseSettings):
     companion_timeout_seconds: float = Field(default=20.0, gt=0, le=60)
     proactive_tick_seconds: float = Field(default=30.0, gt=0, le=60)
 
+    # Foreground providers and transport have separate finite budgets.
+    turn_timeout_seconds: float = Field(default=35.0, gt=0, le=90)
+    tts_timeout_seconds: float = Field(default=12.0, gt=0, le=60)
+    media_timeout_seconds: float = Field(default=30.0, gt=0, le=90)
+    delivery_timeout_seconds: float = Field(default=25.0, gt=0, le=90)
+
     # Render injects this into every web service. Picking it up automatically
     # removes a whole deployment step — and with it the most common way to end
     # up with a silent bot: deploying, forgetting to paste the URL back in, and

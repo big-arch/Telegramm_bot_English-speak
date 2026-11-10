@@ -109,3 +109,43 @@ def test_blank_db_dsn_falls_back_instead_of_crashing(monkeypatch):
 
     s = Settings(bot_token="x", groq_api_key="k", db_dsn="  postgresql+asyncpg://a/b  ")
     assert s.db_dsn == "postgresql+asyncpg://a/b"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['polling', 'polling_health', 'webhook'])
+async def test_normal_startup_preserves_queued_learner_updates(monkeypatch, mode):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(settings, 'webhook_base_url', 'https://example.onrender.com')
+    monkeypatch.setattr(entry, 'attach_companion_worker', lambda *args: None)
+    monkeypatch.setattr(entry, '_install_home_button', AsyncMock())
+    bot = SimpleNamespace(delete_webhook=AsyncMock(), set_webhook=AsyncMock(), set_my_commands=AsyncMock())
+    dp = SimpleNamespace(resolve_used_update_types=lambda: ['message', 'callback_query'], start_polling=AsyncMock())
+    if mode == 'polling':
+        await entry.run_polling(bot, dp)
+        bot.delete_webhook.assert_awaited_once_with(drop_pending_updates=False)
+    else:
+        # Build with real Bot/Dispatcher because aiogram installs its handler,
+        # then invoke only our startup callback with network methods replaced.
+        real_bot = Bot(token=FAKE_TOKEN)
+        real_dp = Dispatcher()
+        monkeypatch.setattr(real_bot, 'delete_webhook', bot.delete_webhook)
+        monkeypatch.setattr(real_bot, 'set_webhook', bot.set_webhook)
+        monkeypatch.setattr(real_bot, 'set_my_commands', bot.set_my_commands)
+        monkeypatch.setattr(real_dp, 'start_polling', dp.start_polling)
+        if mode == 'webhook':
+            app = entry.build_app(real_bot, real_dp, secret='test-secret')
+        else:
+            captured = []
+            monkeypatch.setattr(entry.web, 'run_app', lambda app, **kwargs: captured.append(app))
+            entry.run_polling_with_health(real_bot, real_dp)
+            app = captured[0]
+        start = next(fn for fn in app.on_startup if getattr(fn, '__module__', None) == entry.__name__ and fn.__name__ == 'on_startup')
+        await start(app)
+        if mode == 'webhook':
+            assert bot.set_webhook.call_args.kwargs['drop_pending_updates'] is False
+        else:
+            bot.delete_webhook.assert_awaited_once_with(drop_pending_updates=False)
+            cleanup = next(fn for fn in app.on_cleanup if fn.__name__ == 'on_cleanup')
+            await cleanup(app)
+        await real_bot.session.close()

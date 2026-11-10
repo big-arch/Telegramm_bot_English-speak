@@ -10,7 +10,7 @@ import secrets
 from datetime import datetime, time, timedelta
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from sqlalchemy import exists, select
+from sqlalchemy import exists, select, update
 
 from bot import personas
 from bot.config import settings
@@ -200,24 +200,37 @@ async def _prepare(db, user, row, now):
     return True
 
 
+async def _fail_pending(db, row):
+    # Never let a stale worker change a reservation another worker consumed.
+    await db.execute(update(Initiative).where(Initiative.id == row.id,
+        Initiative.status == "pending").values(status="failed")
+        .execution_options(synchronize_session=False))
+    await db.commit()
+    await db.refresh(row)
+
+
 async def _send(db, user, row, bot, now, *, clock=None):
+    await db.refresh(row)
+    if row.status != "pending":
+        return
     if not row.text:
         try:
             if not await _prepare(db, user, row, now):
                 return
         except Exception as exc:
             logger.warning("initiative generation failed user=%s error=%s", user.id, type(exc).__name__)
-            row.status = "failed"
-            await db.commit()
+            await _fail_pending(db, row)
             return
     # Production uses a fresh clock after generation; deterministic tick(now=)
     # freezes time for tests. Never send past a window during a slow provider.
     now = clock() if clock else now
     # Re-load after the provider call, and check under the input lock again.
     await db.refresh(user)
+    await db.refresh(row)
+    if row.status != "pending":
+        return
     if not await _eligible(db, user, row, now):
-        row.status = "failed"
-        await db.commit()
+        await _fail_pending(db, row)
         return
     current_session = await SessionRepo(db).active_for(user.id)
     current_id = current_session.id if current_session else None
@@ -225,14 +238,20 @@ async def _send(db, user, row, bot, now, *, clock=None):
     if row.session_id != current_id or row.persona_key != current_persona:
         # A prepared retry belongs to the conversation it was generated for.
         # Skip if input during downtime selected a different scene/persona.
-        row.status = "failed"
-        await db.commit()
+        await _fail_pending(db, row)
         return
     key, fact = await _reason(db, user, now)
     # A memory clear/expiry or another consumed reason invalidates prepared text.
     if key != row.reason_key:
-        row.status = "failed"
-        await db.commit()
+        await _fail_pending(db, row)
+        return
+    # A deployment may briefly overlap workers despite the one-replica config.
+    # Stale ORM state must never grant a second send for this same reservation.
+    claimed = await db.execute(update(Initiative).where(
+        Initiative.id == row.id, Initiative.status == "pending").values(
+            status="sending", sent_at=now).execution_options(synchronize_session=False))
+    if claimed.rowcount != 1:
+        await db.rollback()
         return
     row.status = "sending"
     row.sent_at = now
@@ -330,8 +349,7 @@ async def tick(bot, *, now=None):
                         current = clock()
                         if (row.local_day != local_day(user, current) or current >= utc(row.window_end)
                                 or (row.retry_at is None and current - utc(row.scheduled_at) >= timedelta(minutes=2))):
-                            row.status = "failed"
-                            await db.commit()
+                            await _fail_pending(db, row)
                             continue
                         if row.retry_at and current < utc(row.retry_at):
                             continue
@@ -339,8 +357,7 @@ async def tick(bot, *, now=None):
                             await _send(db, user, row, bot, current, clock=clock)
                         else:
                             # Skip rather than postpone a slot until they qualify.
-                            row.status = "failed"
-                            await db.commit()
+                            await _fail_pending(db, row)
             except Exception as exc:
                 logger.warning("companion user failed user=%s error=%s", user_id, type(exc).__name__)
 

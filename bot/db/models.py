@@ -444,3 +444,22 @@ class DailyPractice(Base):
     turn_id: Mapped[int] = mapped_column(ForeignKey('turns.id', ondelete='CASCADE'), primary_key=True)
     plan_id: Mapped[int] = mapped_column(ForeignKey('daily_plans.id', ondelete='CASCADE'), index=True)
     kind: Mapped[str] = mapped_column(String(16))
+
+
+class IncomingTurn(Base):
+    """A Telegram message identity and its durable, owner-scoped recovery state."""
+    __tablename__ = 'incoming_turns'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), index=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    message_id: Mapped[int] = mapped_column(BigInteger)
+    modality: Mapped[str] = mapped_column(String(12))
+    transcript: Mapped[str | None] = mapped_column(Text)
+    input_json: Mapped[str] = mapped_column(Text, default='{}')
+    result_json: Mapped[str | None] = mapped_column(Text)
+    session_id: Mapped[int | None] = mapped_column(ForeignKey('sessions.id', ondelete='SET NULL'))
+    turn_id: Mapped[int | None] = mapped_column(ForeignKey('turns.id', ondelete='SET NULL'), unique=True)
+    state: Mapped[str] = mapped_column(String(20), default='received')
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (UniqueConstraint('chat_id', 'message_id', name='uq_incoming_message'),)

@@ -27,6 +27,8 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, ErrorEvent, Message
 from aiohttp import web
+from sqlalchemy import select
+from bot.db.models import IncomingTurn
 
 from bot.config import settings
 from bot.db.base import engine, sessionmaker
@@ -112,6 +114,26 @@ def build_storage():
     return MemoryStorage()
 
 
+async def require_durable_intake(event):
+    """A failed learner update may only be ACKed after its input was saved."""
+    message = event.update.message
+    if not isinstance(message, Message) or not (
+        message.voice or message.photo or
+        (message.document and (message.document.mime_type or "").startswith("image/")) or
+        (message.text and not message.text.startswith("/"))
+    ):
+        return None
+    async with sessionmaker() as db:
+        row = await db.scalar(select(IncomingTurn).where(
+            IncomingTurn.chat_id == message.chat.id,
+            IncomingTurn.message_id == message.message_id))
+    if row is None:
+        # No durable receipt: fail the HTTP request so Telegram can retry.
+        # A database outage must not become a successful but lost intake ACK.
+        raise event.exception
+    return row
+
+
 def build_dispatcher() -> Dispatcher:
     dp = Dispatcher(storage=build_storage())
 
@@ -137,17 +159,23 @@ def build_dispatcher() -> Dispatcher:
                     await UserRepo(session).mark_blocked(tg_user.id)
             return True
 
+        incoming = await require_durable_intake(event)
         with suppress(Exception):
             message = event.update.message
             if isinstance(message, Message):
-                await message.answer(ERROR_GENERIC)
+                if incoming is not None:
+                    from bot.handlers.conversation import _recovery_notice
+                    status = await message.answer(ERROR_GENERIC)
+                    await _recovery_notice(status, incoming)
+                else:
+                    await message.answer(ERROR_GENERIC)
         return True
 
     return dp
 
 
 async def run_polling(bot: Bot, dp: Dispatcher) -> None:
-    await bot.delete_webhook(drop_pending_updates=True)
+    await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), close_bot_session=False)
 
 
@@ -222,7 +250,7 @@ def build_app(bot: Bot, dp: Dispatcher, secret: str) -> web.Application:
             url=url,
             secret_token=secret,
             allowed_updates=dp.resolve_used_update_types(),
-            drop_pending_updates=True,
+            drop_pending_updates=False,
         )
         await bot.set_my_commands(COMMANDS)
         logger.info("webhook set to %s", url)
@@ -248,7 +276,21 @@ def build_app(bot: Bot, dp: Dispatcher, secret: str) -> web.Application:
 
     attach_webapp(app, bot_token=settings.bot_token.get_secret_value())
 
-    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(
+    class DurableRequestHandler(SimpleRequestHandler):
+        async def _handle_request(self, bot, request):
+            # SimpleRequestHandler's default background ACK and the dispatcher's
+            # 55-second webhook fallback can acknowledge before intake commits
+            # (e.g. while waiting for the same learner's lock). Await dispatch
+            # directly; Telegram may retry a slow HTTP response, but persisted
+            # conversational message IDs make that replay harmless.
+            from aiogram.methods import TelegramMethod
+            result = await self.dispatcher.feed_raw_update(
+                bot, await request.json(loads=bot.session.json_loads), **self.data)
+            return web.Response(body=self._build_response_writer(bot=bot,
+                result=result if isinstance(result, TelegramMethod) else None))
+
+    DurableRequestHandler(dispatcher=dp, bot=bot, secret_token=secret,
+                          handle_in_background=False).register(
         app, path=settings.webhook_path
     )
     setup_application(app, dp, bot=bot)
@@ -292,7 +334,7 @@ def run_polling_with_health(bot: Bot, dp: Dispatcher) -> None:
 
     async def on_startup(application: web.Application) -> None:
         nonlocal polling_task
-        await bot.delete_webhook(drop_pending_updates=True)
+        await bot.delete_webhook(drop_pending_updates=False)
         await bot.set_my_commands(COMMANDS)
         polling_task = asyncio.create_task(
             dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), close_bot_session=False)

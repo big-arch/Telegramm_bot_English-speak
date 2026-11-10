@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession as DbSession
 
+from bot.config import settings
 from bot import personas as personas_mod
 from bot import scenarios as scenarios_mod
 from bot.db.models import ErrorRecord, Session, Topic, Turn, User
@@ -92,6 +93,7 @@ async def process_turn(
     metrics: FluencyMetrics | None = None,
     photo_description: str | None = None,
     image_file_id: str | None = None,
+    incoming=None,
 ) -> TurnResult:
     """One exchange.
 
@@ -140,33 +142,52 @@ async def process_turn(
         care=care,
     )
 
+    reply_task = asyncio.wait_for(reply_task, timeout=settings.turn_timeout_seconds)
+
+    async def optional(call, fallback):
+        try:
+            return await asyncio.wait_for(call, timeout=settings.turn_timeout_seconds)
+        except Exception as exc:
+            logger.warning("optional turn provider failed error=%s", type(exc).__name__)
+            return fallback
+
     async def _no_goals() -> set[int]:
         return set()
 
     goals_task = (
-        roleplay.check_goals(
+        optional(roleplay.check_goals(
             scenario, done,
             partner_line=(past[-1].assistant_text if past else convo.opening_line) or "",
             utterance=text,
-        )
+        ), set())
         if scenario and not is_photo
         else _no_goals()
     )
+
+    async def together(*calls):
+        tasks = [asyncio.create_task(call) for call in calls]
+        try:
+            return await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     if is_photo:
         # Nothing the learner said, so nothing to assess. Running the assessor
         # on the model's own description would manufacture errors they never
         # made and put them in their history.
-        (reply, reply_usage), newly_met = await asyncio.gather(reply_task, goals_task)
+        (reply, reply_usage), newly_met = await together(reply_task, goals_task)
         assessment, assess_usage = None, Usage()
     else:
-        assess_task = llm.assess(
+        assess_task = optional(llm.assess(
             utterance=text,
             level=user.productive_level,
             modality=modality,
             recent_categories=weak,
-        )
-        (reply, reply_usage), (assessment, assess_usage), newly_met = await asyncio.gather(
+        ), (None, Usage()))
+        (reply, reply_usage), (assessment, assess_usage), newly_met = await together(
             reply_task, assess_task, goals_task
         )
 
@@ -265,21 +286,20 @@ async def process_turn(
         llm_out=reply_usage.output_tokens + assess_usage.output_tokens,
     )
 
+    result = TurnResult(reply=reply, turn=turn, assessment=assessment,
+                        photo_query=photo_query, goals_met=tuple(sorted(newly_met)),
+                        scenario_complete=scenario_complete)
+    if incoming is not None:
+        from bot.services.recovery import save_result
+        save_result(incoming, result)
+
     # One commit per unit of work: the turn, its errors, its cards and the
     # counters land together or not at all.
     await db.commit()
 
-    # Optional memory work cannot roll back the already-saved main exchange.
-    await memory.refresh(db, user)
-
-    return TurnResult(
-        reply=reply,
-        turn=turn,
-        assessment=assessment,
-        photo_query=photo_query,
-        goals_met=tuple(sorted(newly_met)),
-        scenario_complete=scenario_complete,
-    )
+    # The existing worker processes five-turn/idle batches. Extraction must
+    # never hold up an already generated primary reply.
+    return result
 
 
 _LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"]

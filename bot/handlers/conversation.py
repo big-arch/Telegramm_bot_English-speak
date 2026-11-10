@@ -27,7 +27,7 @@ from bot import scenarios as scenarios_mod
 from bot.callbacks import FinishCB, HintCB, TopicCB, RecoverCB
 from bot.config import settings
 from bot.db.models import ErrorRecord, IncomingTurn, Session, Topic, Turn, User
-from bot.db.repositories import ErrorRepo, SessionRepo, TopicRepo, TurnRepo, UsageRepo
+from bot.db.repositories import ErrorRepo, SessionRepo, TurnRepo, UsageRepo
 from bot.keyboards.common import debrief_kb, opening_kb, reader_kb
 from bot.services import conversation as convo_service
 from bot.services import feedback, fluency, hints, images, llm, memory, portraits, recovery, stt, vision, wellbeing
@@ -167,28 +167,6 @@ async def give_hint(
     await query.message.answer(
         hints.render(suggestions, with_russian=user.productive_level in {"A1", "A2"})
     )
-
-
-async def _ensure_session(session: DbSession, user: User) -> Session:
-    """Get the open conversation, or open a free-talk one.
-
-    Someone who just starts talking should not be told to press a button first.
-    """
-    repo = SessionRepo(session)
-    convo = await repo.active_for(user.id)
-    if convo is not None:
-        return convo
-
-    topic = await TopicRepo(session).by_slug("free_talk")
-    convo = await repo.start(
-        user_id=user.id,
-        persona_key=user.persona_key,
-        topic_id=topic.id if topic else None,
-    )
-    if topic:
-        convo.opening_line = topic.opening_line
-        await session.commit()
-    return convo
 
 
 async def _reply(
@@ -488,9 +466,9 @@ async def _resume(message, session, user, bot, row, *, explicit=False):
             await status.delete()
         return
     # A retry belongs to the original scene, even after another one was opened.
-    convo = await session.get(Session, row.session_id) if row.session_id else await _ensure_session(session, user)
+    convo = await session.get(Session, row.session_id) if row.session_id else None
     if convo is None:
-        await _recovery_notice(status, row)
+        await status.edit_text("Исходная беседа больше недоступна. Отправь сообщение заново.")
         return
     topic = await _topic_of(session, convo)
     try:

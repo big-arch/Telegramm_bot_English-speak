@@ -9,6 +9,7 @@ nicety, a reply is the product.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -127,8 +128,14 @@ async def process_turn(
         topic.goal_prompt if topic else None
     )
 
+    selection = json.loads(incoming.input_json).get('daily_selection') if incoming is not None else None
     if not scenario:
-        goal = await daily.context(db, user, convo) or goal
+        if incoming is not None:
+            # Intake captured the original daily task (including explicit none).
+            # Do not teach a newly selected task using an earlier utterance.
+            goal = selection['prompt'] if selection else goal
+        else:
+            goal = await daily.context(db, user, convo) or goal
 
     reply_task = llm.tutor_reply(
         history=history,
@@ -239,7 +246,10 @@ async def process_turn(
         from bot.services.progress import word_count
         turn.word_count = word_count(text)
     await TurnRepo(db).add(turn)
-    await daily.record_turn(db, user, turn)
+    if incoming is None:
+        await daily.record_turn(db, user, turn)
+    else:
+        await daily.record_turn(db, user, turn, selection=selection)
 
     if assessment is not None:
         await error_repo.add_many(

@@ -108,18 +108,51 @@ async def select_task(db, user, plan, convo, *, kind='conversation', now=None):
     await db.flush()
 
 
-async def record_turn(db, user, turn):
-    """Link a newly saved substantive turn once to its selected task; never commit."""
-    if turn.user_id != user.id or turn.modality not in ('text', 'voice') or not turn.user_text.strip():
-        return
-    now = utc(turn.created_at)
+async def capture_selection(db, user, convo, *, now=None):
+    """Small intake snapshot of the selected task, never a newly created plan."""
+    if convo.scenario_key:
+        return None
+    now = utc(now)
     plan = await db.scalar(select(DailyPlan).where(DailyPlan.user_id == user.id,
         DailyPlan.local_day == local_day(user, now)))
     if plan is None or plan.active_task not in ('conversation', 'skill'):
-        return
+        return None
     kind = plan.active_task
     session_id = plan.session_id if kind == 'conversation' else plan.skill_session_id
     started = plan.conversation_started_at if kind == 'conversation' else plan.skill_started_at
+    if session_id != convo.id or not started or getattr(plan, f'{kind}_completed_at'):
+        return None
+    prompt = (f'Current daily practice: {plan.skill_prompt}' if kind == 'skill'
+              else f'Current daily conversation: {plan.conversation_prompt}')
+    return dict(plan_id=plan.id, kind=kind, session_id=convo.id,
+                started_at=utc(started).isoformat(), prompt=prompt)
+
+
+_CURRENT_SELECTION = object()
+
+
+async def record_turn(db, user, turn, *, selection=_CURRENT_SELECTION):
+    """Link a source turn once; recovery may supply its original intake task."""
+    if turn.user_id != user.id or turn.modality not in ('text', 'voice') or not turn.user_text.strip():
+        return
+    now = utc(turn.created_at)
+    if selection is _CURRENT_SELECTION:
+        plan = await db.scalar(select(DailyPlan).where(DailyPlan.user_id == user.id,
+            DailyPlan.local_day == local_day(user, now)))
+        if plan is None or plan.active_task not in ('conversation', 'skill'):
+            return
+        kind = plan.active_task
+        session_id = plan.session_id if kind == 'conversation' else plan.skill_session_id
+        started = plan.conversation_started_at if kind == 'conversation' else plan.skill_started_at
+    else:
+        # An explicit no-task snapshot must never fall through to a later choice.
+        if not selection or selection.get('kind') not in ('conversation', 'skill'):
+            return
+        plan = await db.get(DailyPlan, selection['plan_id'])
+        if plan is None or plan.user_id != user.id:
+            return
+        kind, session_id = selection['kind'], selection['session_id']
+        started = datetime.fromisoformat(selection['started_at'])
     start, end = bounds(plan)
     if (session_id != turn.session_id or not started or now < max(start, utc(started))
             or now >= end or getattr(plan, f'{kind}_completed_at')):

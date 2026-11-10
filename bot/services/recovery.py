@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 
 from bot.config import settings
 from bot.db.models import IncomingTurn, Turn
-from bot.db.repositories import UsageRepo
+from bot.db.repositories import SessionRepo, TopicRepo, UsageRepo
 from bot.db.upsert import insert
 from bot.services import conversation, llm
 from bot.services.companion_time import utc
@@ -42,9 +42,26 @@ def _owner(user, row):
 async def receive(db, user, *, chat_id, message_id, modality, transcript=None, metadata=None):
     """Persist original input before downloading/generating; duplicate IDs keep it."""
     async with user_lock(user.id):
+        existing = await db.scalar(select(IncomingTurn).where(IncomingTurn.chat_id == chat_id,
+                                                              IncomingTurn.message_id == message_id))
+        if existing is not None:
+            _owner(user, existing)
+            return existing
+        # Bind context before any download, quota check or other recoverable
+        # stage. A later /talk or /today selection cannot relabel this input.
+        convo = await SessionRepo(db).active_for(user.id)
+        if convo is None:
+            topic = await TopicRepo(db).by_slug("free_talk")
+            convo = await SessionRepo(db).start(user_id=user.id, persona_key=user.persona_key,
+                                               topic_id=topic.id if topic else None)
+            if topic:
+                convo.opening_line = topic.opening_line
+        from bot.services import daily
+        data = dict(metadata or {})
+        data['daily_selection'] = await daily.capture_selection(db, user, convo)
         stmt = insert(IncomingTurn).values(user_id=user.id, chat_id=chat_id,
             message_id=message_id, modality=modality, transcript=transcript,
-            input_json=json.dumps(metadata or {}), state='received', updated_at=utc())
+            input_json=json.dumps(data), session_id=convo.id, state='received', updated_at=utc())
         await db.execute(stmt.on_conflict_do_nothing(index_elements=['chat_id', 'message_id']))
         await db.commit()
         row = await db.scalar(select(IncomingTurn).where(IncomingTurn.chat_id == chat_id,
@@ -105,12 +122,11 @@ async def generate(db, user, row, *, convo, topic):
             return await restored(db, row)
         await db.refresh(user)
         await db.refresh(convo)
-        if convo.user_id != user.id or (row.session_id and row.session_id != convo.id):
+        if convo.user_id != user.id or row.session_id != convo.id:
             raise PermissionError('Conversation does not match incoming message')
         if row.transcript is None:
             raise ValueError('Transcript must be saved before generation')
         await check_quota(db, user, row)
-        row.session_id = convo.id
         row.state = 'processing'
         row.updated_at = utc()
         await db.commit()

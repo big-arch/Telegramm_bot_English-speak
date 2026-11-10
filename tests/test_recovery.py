@@ -488,3 +488,118 @@ async def test_optional_picture_timeout_does_not_cost_saved_primary_reply(db, se
     await handler._reply(bot, db, chat_id=777, convo=convo, user=user,
                          text='Here is a photo. What do you see?', photo_query='park', turn_id=1)
     spoken.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('modality, failure, original_scene', [
+    ('voice', 'media', True), ('photo', 'media', True),
+    ('voice', 'quota', True), ('voice', 'media', False),
+])
+async def test_retry_keeps_original_session_before_media_or_quota_exit(db, setup, monkeypatch, modality, failure, original_scene):
+    from datetime import datetime
+    from aiogram.types import CallbackQuery, Chat, Message, PhotoSize, User as TgUser, Voice
+    from bot import scenarios
+    from bot.callbacks import RecoverCB
+    from bot.db.models import DailyPractice, IncomingTurn
+    from bot.db.repositories import SessionRepo, UsageRepo
+    from bot.handlers import conversation as handler
+    from bot.services import daily, roleplay, stt, vision
+    from bot.services.companion_time import utc
+    user, original, reply, assess = setup
+    original_id = original.id
+    if original_scene:
+        original.scenario_key = 'coffee'
+    else:
+        # Exercise automatic free-session creation before a failed download.
+        original.finished_at = utc()
+    await db.commit()
+    class Status:
+        async def edit_text(self, *args, **kwargs): pass
+        async def delete(self): pass
+    async def answer(self, *args, **kwargs): return Status()
+    async def qanswer(self, *args, **kwargs): pass
+    monkeypatch.setattr(Message, 'answer', answer)
+    monkeypatch.setattr(CallbackQuery, 'answer', qanswer)
+    monkeypatch.setattr(handler, '_reply', AsyncMock())
+    monkeypatch.setattr(handler.roleplay, 'after_turn', AsyncMock())
+    monkeypatch.setattr(roleplay, 'check_goals', AsyncMock(return_value={0}))
+    monkeypatch.setattr(stt, 'transcribe', AsyncMock(return_value=SimpleNamespace(
+        text='I would like a coffee please.', is_empty=False, words=[], duration=2)))
+    monkeypatch.setattr(vision, 'available', lambda: True)
+    monkeypatch.setattr(vision, 'describe', AsyncMock(return_value=('A cup of coffee.', Usage(), [])))
+    bot = SimpleNamespace(get_file=AsyncMock(side_effect=OSError('download unavailable')),
+        download_file=AsyncMock(return_value=SimpleNamespace(read=lambda: b'media')))
+    if failure == 'quota':
+        monkeypatch.setattr(settings, 'free_daily_turns', 1)
+        await UsageRepo(db).bump(user_id=user.id, day=utc().strftime('%Y-%m-%d'), voice_turns=1)
+        await db.commit()
+    media = {'voice': Voice(file_id='original', file_unique_id='v', duration=2)} if modality == 'voice' else {
+        'photo': [PhotoSize(file_id='original', file_unique_id='p', width=10, height=10)]}
+    message = Message(message_id=101, date=datetime.now(), chat=Chat(id=777, type='private'),
+        from_user=TgUser(id=777, is_bot=False, first_name='Test'), **media)
+    await (handler.on_voice if modality == 'voice' else handler.on_photo)(message, db, user, bot)
+    row = await db.scalar(select(IncomingTurn))
+    intended = await SessionRepo(db).active_for(user.id)
+    intended_id = original_id if original_scene else intended.id if intended is not None else None
+    # Save observed early binding but finish the switch/retry before asserting.
+    early_session_id = row.session_id
+    replacement = await SessionRepo(db).start(user_id=user.id, persona_key='emma', topic_id=None)
+    replacement.scenario_key = 'hotel'
+    await db.commit()
+    # Even duplicate delivery of the old input cannot rebind it to the new scene.
+    await (handler.on_voice if modality == 'voice' else handler.on_photo)(message, db, user, bot)
+    bot.get_file.side_effect = None
+    bot.get_file.return_value = SimpleNamespace(file_path='file')
+    monkeypatch.setattr(settings, 'free_daily_turns', 0)
+    query = CallbackQuery(id='retry-original', from_user=message.from_user, chat_instance='c', message=message)
+    await handler.retry_turn(query, RecoverCB(record_id=row.id), db, user, bot)
+    turn = await db.get(Turn, row.turn_id)
+    await db.refresh(replacement)
+    assert intended_id is not None and early_session_id == intended_id
+    assert row.session_id == turn.session_id == intended_id
+    assert replacement.turn_count == 0 and not replacement.goals_done
+    if original_scene and modality == 'voice':
+        assert roleplay.check_goals.call_args.args[0].key == 'coffee'
+        await db.refresh(original)
+        assert scenarios.parse_done(original.goals_done) == {0}
+    else:
+        roleplay.check_goals.assert_not_awaited()
+    assert await db.scalar(select(func.count(DailyPractice.turn_id))) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('original_kind', [None, 'conversation', 'skill'])
+async def test_delayed_input_never_earns_a_later_daily_selection(db, setup, monkeypatch, original_kind):
+    from bot.db.models import DailyPractice
+    from bot.services import daily
+    user, convo, reply, assess = setup
+    plan = await daily.get_or_create(db, user)
+    if original_kind:
+        await daily.select_task(db, user, plan, convo, kind=original_kind)
+        await db.commit()
+    # The saved input predates a later selection in exactly the same Session.
+    row = await incoming(db, user, 102, modality='voice')
+    reply.side_effect = RuntimeError('first generation failed')
+    with pytest.raises(RuntimeError):
+        await generate(db, user, convo, row)
+    assert row.state == 'failed' and row.result_json is None
+    await db.refresh(plan)  # rollback expired the independently loaded plan
+    reply.side_effect = None
+    selected_later = 'conversation' if original_kind == 'skill' else 'skill'
+    await daily.select_task(db, user, plan, convo, kind=selected_later)
+    await db.commit()
+    duplicate = await incoming(db, user, 102, modality='voice', text='A changed payload')
+    assert duplicate.id == row.id and duplicate.transcript == 'I went shopping yesterday.'
+    await generate(db, user, convo, row)
+    evidence = await db.scalar(select(DailyPractice))
+    if original_kind is None:
+        assert evidence is None
+        assert reply.call_args.kwargs['topic_goal'] is None
+    else:
+        assert evidence.kind == original_kind and evidence.plan_id == plan.id
+        expected = plan.skill_prompt if original_kind == 'skill' else plan.conversation_prompt
+        assert expected in reply.call_args.kwargs['topic_goal']
+    assert plan.active_task == selected_later  # retry never changes current UI choice
+    assert not getattr(plan, f'{selected_later}_completed_at')
+    await generate(db, user, convo, row)
+    assert reply.await_count == assess.await_count == 2

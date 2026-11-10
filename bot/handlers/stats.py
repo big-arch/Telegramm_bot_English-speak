@@ -108,6 +108,16 @@ async def cmd_stats(message: Message, session: DbSession) -> None:
         f"(из них выбрано вручную: {data['tapped']})",
     ]
 
+    learning = data['learning']
+    events = learning['events']
+    lines += ['', '<b>Возврат и действия</b>',
+        f"На следующий местный день: {learning['next_day_returned']}/{learning['next_day_eligible']} ({_percent(learning['next_day_returned'],learning['next_day_eligible'])})",
+        f"Позже следующего дня: {learning['later_returned']}/{learning['later_eligible']} ({_percent(learning['later_returned'],learning['later_eligible'])})",
+        f"Первый разговор завершён: {events['first_conversation']} ({_percent(events['first_conversation'],data['spoke'])} от заговоривших) · разбор открыт: {events['debrief']}",
+        f"Карточек повторено: {events['card_review']} · дней с завершением повторения: {events['review_completed']}",
+        f"Инициатив доставлено: {events['initiative']} · ответов за 24 ч: {events['initiative_answer']} ({_percent(events['initiative_answer'],events['initiative'])})",
+        '<i>Ответ после инициативы — атрибуция по времени, не доказательство причинности. События собираются с обновления.</i>']
+
     if daily:
         busiest = max(count for _, _, count in daily)
         lines += ["", "<b>Последние две недели</b>"]

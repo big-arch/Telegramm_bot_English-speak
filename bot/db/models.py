@@ -399,3 +399,37 @@ class Initiative(Base):
         UniqueConstraint("user_id", "local_day", "slot", name="uq_initiative_slot"),
         Index("ix_initiatives_status_schedule", "status", "scheduled_at"),
     )
+
+
+class DailyPlan(Base):
+    """A stable task snapshot; completion is backed by saved actions."""
+    __tablename__ = 'daily_plans'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), index=True)
+    local_day: Mapped[str] = mapped_column(String(10))
+    timezone_name: Mapped[str] = mapped_column(String(64))
+    conversation_prompt: Mapped[str] = mapped_column(Text)
+    skill_category: Mapped[str | None] = mapped_column(String(24))
+    skill_prompt: Mapped[str] = mapped_column(Text)
+    card_ids_json: Mapped[str] = mapped_column(Text, default='[]')
+    session_id: Mapped[int | None] = mapped_column(ForeignKey('sessions.id', ondelete='SET NULL'))
+    skill_session_id: Mapped[int | None] = mapped_column(ForeignKey('sessions.id', ondelete='SET NULL'))
+    conversation_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    skill_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    conversation_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    skill_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cards_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _ts()
+    __table_args__ = (UniqueConstraint('user_id', 'local_day', name='uq_daily_user_day'),)
+
+
+class LearningEvent(Base):
+    """Text-free, idempotent product events, committed with the real action."""
+    __tablename__ = 'learning_events'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), index=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    source_key: Mapped[str] = mapped_column(String(96))
+    local_day: Mapped[str] = mapped_column(String(10))
+    created_at: Mapped[datetime] = _ts()
+    __table_args__ = (UniqueConstraint('user_id', 'kind', 'source_key', name='uq_learning_event'),)

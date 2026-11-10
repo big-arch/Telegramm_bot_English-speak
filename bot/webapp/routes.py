@@ -113,6 +113,8 @@ async def read_turn(request: web.Request) -> web.Response:
             raise web.HTTPForbidden(text=FORBIDDEN)
 
         known = await CardRepo(db).lemmas_for(user.id, origin="tapped")
+        from bot.services.analytics import capture
+        await capture(db, user, "debrief", f"reader:{turn.id}")
         await _note_open(db, user, "reader_opens")
 
     return web.json_response(
@@ -302,15 +304,20 @@ async def review_answer(request: web.Request) -> web.Response:
         user = await _learner(request, db, body)
         repo = CardRepo(db)
 
-        if knows:
-            if not await repo.archive(user_id=user.id, card_id=card_id):
-                raise web.HTTPForbidden(text="not your card")
-            await db.commit()
-            return web.json_response({"archived": True})
-
         card = await db.get(UserCard, card_id)
         if card is None or card.user_id != user.id:
             raise web.HTTPForbidden(text="not your card")
+        from bot.services.analytics import reviewed, review_finished
+        # An archived duplicate is already answered; do not manufacture another event.
+        if card.state == 'archived':
+            return web.json_response({"archived": True})
+        await reviewed(db, user, card, 4 if knows else 1)
+        if knows:
+            await repo.archive(user_id=user.id, card_id=card_id)
+            await db.flush()
+            await review_finished(db,user)
+            await db.commit()
+            return web.json_response({"archived": True})
 
         updated = srs.review(
             srs.CardState(
@@ -326,6 +333,8 @@ async def review_answer(request: web.Request) -> web.Response:
         card.state = updated.state
         card.due_at = srs.due_at(updated)
         card.last_reviewed_at = datetime.now(timezone.utc)
+        await db.flush()
+        await review_finished(db,user)
         await db.commit()
 
     return web.json_response({"archived": False})

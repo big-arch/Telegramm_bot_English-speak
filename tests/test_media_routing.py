@@ -121,6 +121,7 @@ async def test_every_button_under_more_does_something(monkeypatch):
     from bot.keyboards.common import more_kb
 
     targets = {
+        "today": (menu.daily, "cmd_today"),
         "progress": (menu.progress, "cmd_progress"),
         "mistakes": (menu.progress, "cmd_mistakes"),
         "settings": (menu.settings, "cmd_settings"),

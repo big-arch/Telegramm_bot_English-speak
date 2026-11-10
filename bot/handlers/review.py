@@ -116,22 +116,8 @@ async def on_review(
         return
 
     now = datetime.now(timezone.utc)
-    elapsed = (
-        (now - card.last_reviewed_at).total_seconds() / 86400 if card.last_reviewed_at else 0.0
-    )
-
-    # Log before mutating: the log is what an FSRS optimiser would be fitted to,
-    # and it needs the state as it was going in.
-    session.add(
-        ReviewLog(
-            user_id=user.id,
-            card_id=card.id,
-            grade=callback_data.grade,
-            elapsed_days=round(elapsed, 3),
-            interval_before=card.interval_days,
-            ease_before=card.ease,
-        )
-    )
+    from bot.services.analytics import reviewed, review_finished
+    await reviewed(session, user, card, callback_data.grade, now=now)
 
     updated = srs.review(
         srs.CardState(
@@ -150,6 +136,8 @@ async def on_review(
     card.state = updated.state
     card.last_reviewed_at = now
     card.due_at = srs.due_at(updated, now)
+    await session.flush()
+    await review_finished(session, user, now=now)
     await session.commit()
 
     await query.message.edit_text(

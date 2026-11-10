@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession as DbSession
 
 from bot.callbacks import MenuCB
 from bot.db.models import User
-from bot.handlers import photo, progress, review, roleplay, settings, start
+from bot.handlers import daily, photo, progress, review, roleplay, settings, start
 from bot.handlers import conversation
 from bot.keyboards.common import FINISH, MORE, TALK, WORDS, main_kb, more_kb
 from bot.texts import PANEL_ON
@@ -85,6 +85,8 @@ async def pick_more(
     action = callback_data.action
     if action == "finish":  # moved to the panel; old menus still send it
         await conversation.cmd_finish(message, session, user, bot)
+    elif action == "today":
+        await daily.cmd_today(message, session, user)
     elif action == "progress":
         await progress.cmd_progress(message, session, user)
     elif action == "mistakes":

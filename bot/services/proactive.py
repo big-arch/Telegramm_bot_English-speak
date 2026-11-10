@@ -62,10 +62,12 @@ async def note_reply(db, user, *, now=None):
     user.last_substantive_at = now
     row = await db.scalar(select(Initiative).where(
         Initiative.user_id == user.id, Initiative.status == "sent",
-        Initiative.sent_at >= now - timedelta(hours=24),
+        Initiative.sent_at >= now - timedelta(hours=24), Initiative.sent_at <= now,
     ).order_by(Initiative.sent_at.desc(), Initiative.id.desc()).limit(1))
-    if row and row.replied_at is None:
+    if row and row.replied_at is None and utc(row.sent_at) <= now:
         row.replied_at = now
+        from bot.services.analytics import capture
+        await capture(db, user, "initiative_answer", str(row.id), now=now)
     await db.flush()
 
 
@@ -160,13 +162,11 @@ async def _reason(db, user, now):
 
 
 async def practice_invitation(db, user, *, now=None):
-    """Task 2 may replace this hook with the same persisted /today plan.
-
-    Returns (text, Usage). The fallback is a concrete generic practice, never
-    claimed to be yesterday's topic or something the learner said.
-    """
+    """Use the same stable local-day plan as /today, without a provider call."""
+    from bot.services import daily
     from bot.services.backends import Usage
-    return "Two minutes of English? Tell me one good thing about your day.", Usage()
+    plan = await daily.get_or_create(db, user, now=now)
+    return f'Two minutes of English? {plan.conversation_prompt}', Usage()
 
 
 async def _prepare(db, user, row, now):
@@ -193,7 +193,7 @@ async def _prepare(db, user, row, now):
                     "at most 45 words, keeping its exact task. Never invent a personal fact, event or prior "
                     "conversation. One concrete question, no greeting that implies a real-life meeting."),
             messages=[{"role": "user", "content": practice}], max_tokens=140))
-        row.text = text.strip()[:1200] if text and text.strip() else practice
+        row.text = text.strip()[:1200] if text and practice.removeprefix("Two minutes of English? ") in text else practice
         await UsageRepo(db).bump(user_id=user.id, day=local_day(user, now),
                                  llm_in=usage.input_tokens, llm_out=usage.output_tokens)
     await db.commit()
@@ -286,6 +286,16 @@ async def _send(db, user, row, bot, now, *, clock=None):
         db.add(convo)
         await db.flush()
         row.session_id = convo.id
+    from bot.services.analytics import capture
+    await capture(db, user, "initiative", str(row.id), now=now)
+    # A delivered daily invitation participates in the very same plan.
+    if row.reason_key == "practice":
+        from bot.db.models import DailyPlan
+        plan = await db.scalar(select(DailyPlan).where(DailyPlan.user_id == user.id,
+            DailyPlan.local_day == local_day(user, now)))
+        if plan is not None and not plan.conversation_completed_at and plan.session_id != row.session_id:
+            plan.session_id = row.session_id
+            plan.conversation_started_at = now
     await db.commit()
     logger.info("initiative sent user=%s slot=%s", user.id, row.slot)
 

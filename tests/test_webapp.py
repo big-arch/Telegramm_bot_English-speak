@@ -536,3 +536,30 @@ def test_every_mini_app_takes_its_theme_from_telegram_not_the_os():
         html = (Path("bot/webapp") / name).read_text(encoding="utf-8")
         assert "prefers-color-scheme: dark)" not in html.split("<script>")[0], name
         assert "WebApp?.colorScheme" in html, name
+
+@pytest.mark.asyncio
+async def test_reader_and_review_actions_have_idempotent_text_free_events(reader):
+    from datetime import datetime, timezone
+    from sqlalchemy import func, select
+    from bot.db.models import LearningEvent, ReviewLog, UserCard, Word
+    from bot.services import daily
+
+    client,turn_id,user_id=reader
+    headers={"X-Telegram-Init-Data": valid(4242)}
+    async with sessionmaker() as db:
+        user=await db.get(User,user_id)
+        w=Word(lemma='queue',pos='noun'); db.add(w); await db.flush()
+        c=UserCard(user_id=user_id,word_id=w.id,due_at=datetime.now(timezone.utc)); db.add(c); await db.commit()
+        card_id=c.id
+        plan=await daily.get_or_create(db,user)
+        plan_id=plan.id
+    for _ in range(2):
+        assert (await client.get(f'/api/turn?turn={turn_id}',headers=headers)).status==200
+        assert (await client.post('/api/review/answer',json={'card':card_id,'known':True},headers=headers)).status==200
+    async with sessionmaker() as db:
+        assert await db.scalar(select(func.count()).select_from(ReviewLog))==1
+        events=list(await db.scalars(select(LearningEvent)))
+        assert sorted(e.kind for e in events)==['card_review','debrief','review_completed']
+        assert all('stubborn' not in e.source_key for e in events)
+        from bot.db.models import DailyPlan
+        assert (await db.get(DailyPlan,plan_id)).cards_completed_at

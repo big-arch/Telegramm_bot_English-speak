@@ -678,7 +678,7 @@ async def _debrief(message: Message, session: DbSession, user: User, bot: Bot) -
     recent = await ErrorRepo(session).recent_categories(user.id, days=14)
     selected = feedback.select(findings, level=user.productive_level, recent_counts=recent)
 
-    voice_turns = [t for t in turns if t.words_per_minute]
+    voice_turns = [t for t in turns if t.modality == "voice" and t.words_per_minute and t.audio_seconds]
     wpm = (
         sum(t.words_per_minute or 0.0 for t in voice_turns) / len(voice_turns)
         if voice_turns
@@ -687,19 +687,15 @@ async def _debrief(message: Message, session: DbSession, user: User, bot: Bot) -
     scored = [t.accuracy_score for t in turns if t.accuracy_score is not None]
     accuracy = sum(scored) / len(scored) if scored else None
 
-    # Progress against their own past, never against a native baseline.
+    # Weekly progress uses sufficient comparable samples in /progress.
     progress_line = None
-    if voice_turns:
-        previous = await TurnRepo(session).last_voice_turn(user.id, before_id=voice_turns[-1].id)
-        if previous is not None:
-            progress_line = fluency.describe_progress(
-                _metrics_of(voice_turns[-1]), _metrics_of(previous)
-            )
 
     await memory.refresh(session, user, force=True)
 
     await repo.finish(convo, summary=None, accuracy=accuracy, wpm=wpm)
 
+    from bot.services.analytics import capture
+    await capture(session, user, "debrief", str(convo.id))
     await session.commit()
     await status.edit_text(
         _debrief_text(

@@ -124,6 +124,17 @@ class SessionRepo:
         convo.summary = summary
         convo.accuracy = accuracy
         convo.words_per_minute = wpm
+        # First genuine finished conversation, never a replacement or empty session.
+        has_turn = await self.session.scalar(select(Turn.id).where(Turn.session_id == convo.id,
+            Turn.modality.in_(("text", "voice")), Turn.user_text != "").limit(1))
+        previous = await self.session.scalar(select(Turn.id).join(Session, Session.id == Turn.session_id).where(
+            Session.user_id == convo.user_id, Session.id != convo.id,
+            Session.finished_at.is_not(None), Turn.modality.in_(("text", "voice")),
+            Turn.user_text != "").limit(1))
+        if has_turn and previous is None:
+            from bot.services.analytics import capture
+            user = await self.session.get(User, convo.user_id)
+            await capture(self.session, user, "first_conversation", "first", now=convo.finished_at)
         await self.session.commit()
 
     async def history(self, session_id: int, limit: int = 20) -> list[Turn]:
@@ -602,24 +613,6 @@ class StatsRepo:
 
         blocked = await self._count(users.where(User.is_active.is_(False)))
 
-        # The only number that says whether this is a product or a demo: people
-        # who said something, not people who arrived and looked around.
-        spoke = await self._count(
-            select(func.count(func.distinct(Turn.user_id))).select_from(Turn)
-        )
-
-        # ...and of those, the ones who came back on a different day. Second-day
-        # return is the number every consumer product lives or dies on, and it
-        # is invisible in a total-installs figure.
-        days_per_user = (
-            select(Turn.user_id, func.count(func.distinct(func.date(Turn.created_at))).label("days"))
-            .group_by(Turn.user_id)
-            .subquery()
-        )
-        returned = await self._count(
-            select(func.count()).select_from(days_per_user).where(days_per_user.c.days >= 2)
-        )
-
         conversations = await self._count(select(func.count()).select_from(Session))
         finished = await self._count(
             select(func.count()).select_from(Session).where(Session.finished_at.is_not(None))
@@ -652,7 +645,11 @@ class StatsRepo:
         )
         llm_in, llm_out, audio_seconds = tokens.one()
 
+        from bot.services.analytics import aggregate
+        learning = await aggregate(self.session, now=now)
+        spoke, returned = learning["spoke"], learning["returned"]
         return {
+            "learning": learning,
             "total": total,
             "new_today": new_today,
             "new_week": new_week,

@@ -236,6 +236,7 @@ def more_kb() -> InlineKeyboardMarkup:
     """Everything else, as buttons with words instead of slash commands."""
     kb = InlineKeyboardBuilder()
     for action, label in (
+        ("today", "📅 План на сегодня"),
         ("progress", "📊 Мой прогресс"),
         ("mistakes", "📉 Мои ошибки"),
         ("settings", "⚙️ Настройки"),

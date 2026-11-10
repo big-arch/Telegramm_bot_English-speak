@@ -10,6 +10,7 @@ from aiogram import Router
 
 from bot.handlers import (
     companion,
+    daily,
     conversation,
     menu,
     photo,
@@ -28,6 +29,7 @@ router.include_router(companion.router)
 router.include_router(settings.router)
 router.include_router(review.router)
 router.include_router(progress.router)
+router.include_router(daily.router)
 router.include_router(photo.router)
 router.include_router(stats.router)
 router.include_router(roleplay.router)

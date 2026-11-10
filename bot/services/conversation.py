@@ -19,7 +19,7 @@ from bot import personas as personas_mod
 from bot import scenarios as scenarios_mod
 from bot.db.models import ErrorRecord, Session, Topic, Turn, User
 from bot.db.repositories import CardRepo, ErrorRepo, SessionRepo, TurnRepo, UsageRepo
-from bot.services import images, llm, memory, proactive, roleplay, vision, wellbeing
+from bot.services import daily, images, llm, memory, proactive, roleplay, vision, wellbeing
 from bot.services.companion_time import utc
 from bot.services.backends import Usage
 from bot.services.fluency import FluencyMetrics
@@ -125,6 +125,9 @@ async def process_turn(
         topic.goal_prompt if topic else None
     )
 
+    if not scenario:
+        goal = await daily.context(db, user, convo) or goal
+
     reply_task = llm.tutor_reply(
         history=history,
         persona_character=persona.character,
@@ -196,6 +199,7 @@ async def process_turn(
     turn = Turn(
         session_id=convo.id,
         user_id=user.id,
+        created_at=utc(),
         modality=modality,
         image_file_id=image_file_id,
         user_text=f"[photo] {photo_description}" if is_photo else text,
@@ -210,6 +214,9 @@ async def process_turn(
         for column, value in metrics.as_columns().items():
             setattr(turn, column, value)
 
+    if not is_photo and turn.word_count is None:
+        from bot.services.progress import word_count
+        turn.word_count = word_count(text)
     await TurnRepo(db).add(turn)
 
     if assessment is not None:
@@ -244,6 +251,7 @@ async def process_turn(
 
     if not is_photo and text.strip():
         await proactive.note_reply(db, user)
+        await daily.update_completion(db, user)
 
     await UsageRepo(db).bump(
         user_id=user.id,

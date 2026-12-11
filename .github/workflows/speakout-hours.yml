@@ -1,0 +1,24 @@
+name: SpeakOut Moscow
+
+on:
+  schedule:
+    - cron: '39 7,8,12,13,16,17 * * *'
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/speakout-hours.yml'
+
+permissions: {}
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Wake up SpeakOut
+        run: |
+          curl -fsS --retry 2 --retry-all-errors \
+            --retry-delay 5 --max-time 100 \
+            -o health.json \
+            https://speakout-kvoc.onrender.com/healthz
+          jq -e '.ok == true' health.json
